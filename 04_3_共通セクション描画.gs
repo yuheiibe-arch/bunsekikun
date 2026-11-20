@@ -1,9 +1,14 @@
 /**
  * ============================================================================
- * 04_3_共通セクション描画.gs（週次・月次共通フォーマッタ＆共通セクション描画）
- * - スポット応募表、キャンセル・変動検知セクション、新顔累計セクション、AIレビュー枠を一元管理
+ * 04_3_共通セクション描画.gs
+ * - 全テーブル左詰め（'L'）統一・折り返し防止フォーマット
+ * - 『千葉ニュータウン中央』➔『千葉NT』の共通表示省略ヘルパー搭載
  * ============================================================================
  */
+
+function shortClinicText_(val) {
+  return String(val === null || val === undefined ? '' : val).replace(/千葉ニュータウン中央/g, '千葉NT');
+}
 
 function getToneByRate_(rate) {
   if (rate === null || rate === undefined || isNaN(rate)) return 'info';
@@ -17,6 +22,13 @@ function fmtSignedNum_(diff, unit) {
   const d = +Number(diff).toFixed(1);
   if (d === 0) return `±0${unit}`;
   return `${d > 0 ? '+' : ''}${d}${unit}`;
+}
+
+function fmtSignedYenInline_(diffYen) {
+  if (diffYen === null || diffYen === undefined || isNaN(diffYen)) return '-';
+  const d = Math.round(Number(diffYen));
+  if (d === 0) return '±¥0';
+  return `${d > 0 ? '+' : '-'}¥${Math.abs(d).toLocaleString()}`;
 }
 
 function fmtDiffSimple_(curr, past, unit, isYen) {
@@ -41,6 +53,14 @@ function fmtWageWithYoY_(currWage, lyWage) {
   const diff = cVal - lVal;
   if (diff === 0) return `${base} (±0)`;
   return `${base} (${diff > 0 ? '+' : '-'}¥${Math.abs(diff).toLocaleString()})`;
+}
+
+/**
+ * 5区分構成比を1セル1行（約110pt以内）に確実に収める整数丸め表記
+ */
+function fmtCompactRatio5_(g) {
+  const r = (g && g.ratioPct) ? g.ratioPct : { reg: 0, part: 0, dir: 0, agc: 0, hol: 0 };
+  return `常${Math.round(r.reg)}/定${Math.round(r.part)}/直${Math.round(r.dir)}/紹${Math.round(r.agc)}/休${Math.round(r.hol)}%`;
 }
 
 function createEmptyMacroOpsFallback_() {
@@ -85,66 +105,82 @@ function buildSideBySideAppRows_(a) {
   return rows;
 }
 
-/**
- * キャンセル・欠勤・シフト変動要因セクション（週次・月次共通）
- * - 『シフトキャンセル履歴』ベース ＋ 日次変動検知（消滅キャンセル・欠勤変更・他拠点移動）を統合表示
- */
-function appendCancelDetailSection_(body, c, sectionTitle) {
+function appendCancelDetailSection_(body, c, sectionTitle, extraSummaryPrefix) {
   const safeC = c || { totalCount: 0, totalLostHours: 0, urgentCount: 0, urgentHours: 0, autoDetectedCount: 0, moveCount: 0, moveHours: 0, byDocCategory: {}, byTiming: {}, rows: [], details: [] };
   const dc = safeC.byDocCategory || {};
   const catParts = ['スポット', '定期非常勤', '常勤'].filter(k => (dc[k] || 0) > 0).map(k => `${k}:${dc[k]}件`).join(' / ');
   const nonZeroTimings = Object.entries(safeC.byTiming || {}).filter(([, v]) => v > 0).map(([k, v]) => `${k}:${v}件`).join('・');
 
-  const urgentTag = (safeC.urgentCount || 0) > 0 ? `🚨7日内緊急: ${safeC.urgentCount}件(-${safeC.urgentHours || 0}h)` : `時期: ${nonZeroTimings || 'なし'}`;
-  const autoTag = (safeC.autoDetectedCount || 0) > 0 ? ` ｜ 履歴外・変動検知: ${safeC.autoDetectedCount}件` : '';
-  const moveTag = (safeC.moveCount || 0) > 0 ? ` ｜ 🔄他拠点移動(玉突き): ${safeC.moveCount}枠(${safeC.moveHours}h)` : '';
+  const prefix = extraSummaryPrefix ? `${extraSummaryPrefix} ｜ ` : '';
+  const urgentTag = (safeC.urgentCount || 0) > 0 ? `直前7日以内:${safeC.urgentCount}件(-${safeC.urgentHours || 0}h)` : `時期:${nonZeroTimings || 'なし'}`;
+  const autoTag = (safeC.autoDetectedCount || 0) > 0 ? ` ｜ 変動検知:${safeC.autoDetectedCount}件` : '';
+  const moveTag = (safeC.moveCount || 0) > 0 ? ` ｜ 他拠点移動:${safeC.moveCount}枠(${safeC.moveHours}h)` : '';
 
   const subCaption = safeC.totalCount > 0
-    ? `${urgentTag} ｜ 区分：${catParts || '集計済'}${autoTag}${moveTag}`
-    : `対象期間内のキャンセル・欠勤なし${moveTag}（※『シフトキャンセル履歴』＋日次シフト変動を統合監視）`;
+    ? `${prefix}${urgentTag} ｜ 内訳：${catParts || '集計済'}${autoTag}${moveTag}`
+    : `${prefix}対象期間内のキャンセル・急遽欠勤なし${moveTag}`;
 
   if (sectionTitle) appendSectionHeader_(body, sectionTitle, subCaption);
 
   let tableRows = [];
   if (Array.isArray(safeC.rows) && safeC.rows.length > 0) {
-    tableRows = safeC.rows.slice(0, 12).map(r => [r.workD, r.clinic, r.docName, r.detailLabel, r.timing, r.lostStr]);
+    tableRows = safeC.rows.slice(0, 12).map(r => [
+      r.workD, shortClinicText_(r.clinic), r.docName, r.detailLabel, r.timing, r.lostStr
+    ]);
   } else if (Array.isArray(safeC.details) && safeC.details.length > 0) {
     tableRows = safeC.details.slice(0, 12).map(line => {
       const m = String(line).match(/^(\S+)【([^】]+)】(.+?)\s*\[(.+?)\s*\/\s*(.+?)\s*\/\s*(.+?)\]$/);
-      return m ? [m[1], m[2], m[3], m[4], m[5], m[6]] : ['-', '-', line, '-', '-', '-'];
+      return m ? [m[1], shortClinicText_(m[2]), m[3], m[4], m[5], m[6]] : ['-', '-', shortClinicText_(line), '-', '-', '-'];
     });
   }
 
   appendStyledDataTable_(
     body,
-    ['対象勤務日', '拠点（診療科）', '医師名', '医師区分・判定 ([変動検知]=履歴外)', '発生時期', '喪失時間'],
+    ['対象勤務日', '拠点（診療科）', '医師名', '医師区分・種別 ([変動検知]=履歴外)', '連絡時期', '減少時間'],
     tableRows,
-    { colWidths: [68, 102, 88, 142, 58, 58], aligns: ['C', 'L', 'L', 'C', 'C', 'R'], boldFirstCol: false, fontSize: 8, cellPadV: 3 }
+    { colWidths: [66, 98, 90, 150, 56, 56], aligns: ['L', 'L', 'L', 'L', 'L', 'L'], boldFirstCol: false, fontSize: 8, cellPadV: 2.5 }
   );
 }
 
 function buildGroupedNewFaceRows_(newFaces) {
   const nf = newFaces || { newDocs: [], returnDocs: [] };
-  const grouped = new Map();
+  const byDate = new Map();
   const weekdays = ['日', '月', '火', '水', '木', '金', '土'];
-  const addItems = (list, catLabel) => {
-    (list || []).forEach(d => {
-      const key = `${d.date}_${catLabel}`;
-      if (!grouped.has(key)) grouped.set(key, { date: d.date, cat: catLabel, items: [] });
-      const shortRoute = d.route === '紹介会社' ? '紹' : '直';
-      const extra = d.note ? `(${d.note})` : '';
-      grouped.get(key).items.push(`${d.name}先生【${d.clinic}/${shortRoute}】${extra}`);
-    });
-  };
-  addItems(nf.newDocs, '新規(初勤務)');
-  addItems(nf.returnDocs, 'お久しぶり');
 
-  return Array.from(grouped.values())
-    .sort((a, b) => a.date.localeCompare(b.date) || a.cat.localeCompare(b.cat))
+  const ensureDate = dateStr => {
+    if (!byDate.has(dateStr)) byDate.set(dateStr, { date: dateStr, newItems: [], retItems: [] });
+    return byDate.get(dateStr);
+  };
+
+  (nf.newDocs || []).forEach(d => {
+    const shortRoute = d.route === '紹介会社' ? '紹' : '直';
+    ensureDate(d.date).newItems.push(`${d.name}先生【${shortClinicText_(d.clinic)}/${shortRoute}】`);
+  });
+
+  (nf.returnDocs || []).forEach(d => {
+    const shortRoute = d.route === '紹介会社' ? '紹' : '直';
+    const extra = d.note ? `(${d.note})` : '';
+    ensureDate(d.date).retItems.push(`${d.name}先生【${shortClinicText_(d.clinic)}/${shortRoute}】${extra}`);
+  });
+
+  return Array.from(byDate.values())
+    .sort((a, b) => a.date.localeCompare(b.date))
     .map(g => {
       const dObj = new Date(g.date);
       const dow = !isNaN(dObj.getTime()) ? `(${weekdays[dObj.getDay()]})` : '';
-      return [`${g.date}${dow}`, g.cat, `${g.items.length}名`, g.items.join(' ／ ')];
+      const nCnt = g.newItems.length, rCnt = g.retItems.length;
+      const isMixed = nCnt > 0 && rCnt > 0;
+
+      let catLabel = '-';
+      if (isMixed) catLabel = `新規${nCnt}・お久しぶり${rCnt}`;
+      else if (nCnt > 0) catLabel = '新規(初勤務)';
+      else catLabel = 'お久しぶり';
+
+      const formattedList = isMixed
+        ? [...g.newItems.map(x => `[新]${x}`), ...g.retItems.map(x => `[久]${x}`)]
+        : [...g.newItems, ...g.retItems];
+
+      return [`${g.date}${dow}`, catLabel, `${nCnt + rCnt}名`, formattedList.join(' ／ ')];
     });
 }
 
@@ -154,7 +190,7 @@ function appendNewFaceSectionWithCumulative_(body, newFaces, sectionTitle, empty
   appendSectionHeader_(
     body,
     sectionTitle,
-    '初回・久々勤務のフォロー対象医師（表末尾に当月合計・本年度累計の新規／お久しぶり獲得実績を集計）'
+    '同日の新規・お久しぶり医師を1行に集約（混在日は [新]=新規初勤務 / [久]=お久しぶり復帰 で表記｜末尾に当月・本年度累計）'
   );
 
   const detailRows = buildGroupedNewFaceRows_(nf);
@@ -178,16 +214,28 @@ function appendNewFaceSectionWithCumulative_(body, newFaces, sectionTitle, empty
 
   appendStyledDataTable_(
     body,
-    ['対象日 / 集計区分', '区分', '人数', '該当医師一覧 ／ 新規・お久しぶり獲得内訳'],
+    ['対象日 / 集計区分', '内訳区分', '人数', '該当医師一覧 ／ 新規・お久しぶり獲得内訳'],
     rows,
-    { colWidths: [94, 88, 48, 286], aligns: ['C', 'C', 'C', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 3 }
+    { colWidths: [88, 96, 44, 288], aligns: ['L', 'L', 'L', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 2.5 }
   );
 }
 
 function appendUnifiedAiReviewSection_(body, headerTitle, aiCommentary) {
-  const cleanText = String(aiCommentary || '').trim() || '・AIレビューが未生成です（本番実行時に自動生成されます）。';
-  const combinedText = `【${headerTitle}】\n${cleanText}`;
-  const spacer = body.appendParagraph('');
-  styleParagraphSafe_(spacer, { size: 4, spaceBefore: 4, spaceAfter: 0, lineSpacing: 1.0 });
-  appendAiInsightCallout_(body, combinedText);
+  appendSectionHeader_(body, headerTitle, '実績データに基づく構造評価・充足要因・次期推奨アクション');
+  const rawText = String(aiCommentary || '').trim() || '・AIレビューが未生成です（本番実行時に自動生成されます）。';
+  const cleanText = shortClinicText_(rawText);
+  const lines = cleanText.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+
+  lines.forEach(line => {
+    const isSubHead = /^[■◆●▶【]/.test(line);
+    const p = body.appendParagraph(line);
+    styleParagraphSafe_(p, {
+      size: isSubHead ? 8.5 : 8,
+      bold: isSubHead,
+      color: isSubHead ? '#0F172A' : '#334155',
+      spaceBefore: isSubHead ? 4 : 1,
+      spaceAfter: 1.5,
+      lineSpacing: 1.2
+    });
+  });
 }

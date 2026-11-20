@@ -1,8 +1,8 @@
 /**
  * ============================================================================
  * 03_1C_シフト区分判定.gs
- * - 有給・欠勤シフト（時給0円表記）でも『常勤時給』在籍期間と『特別対応医師』契約ルールを照合し、
- *   「常勤」と「定期非常勤」を混同せず切り分ける初期判定を搭載（後段プロファイルでも二重補正）
+ * - 『常勤時給』マスタ（入職日〜退職日）による常勤⇔スポット切り分け
+ * - 「定期非常勤」「非常勤」記載があるシフトが絶対に常勤へ誤分類されない明示ガードを搭載
  * ============================================================================
  */
 
@@ -10,6 +10,8 @@ function resolveFullTimeStatusForShift_(raw, normName, wageNum, ctx, isLeaveRow)
   const FALLBACK_FT_WAGE = 10000;
   const ftMaster = ctx.ftWages || { byId: new Map(), byName: new Map() };
   const cleanId = normalizeLicenseKeyForMaster_(raw.id);
+  const combinedHint = `${raw.tp || ''} ${raw.rm || ''} ${raw.sc || ''}`;
+  const hasExplicitPartTimeWord = /非常勤|アルバイト|スポット/.test(combinedHint);
 
   let matchedRecords = cleanId ? (ftMaster.byId.get(cleanId) || null) : null;
   if (!matchedRecords && !cleanId && normName) {
@@ -25,19 +27,18 @@ function resolveFullTimeStatusForShift_(raw, normName, wageNum, ctx, isLeaveRow)
         ftMatchStatus: activeRec.hasExplicitWage ? 'FT_MASTER_MATCH' : 'FT_MASTER_BLANK_WAGE_10000'
       };
     }
-    // 入職前・退職後の場合：有給行や時給あり行は「非常勤（定期/スポット）」として扱う
-    if (isLeaveRow || wageNum > 0) {
+    if (isLeaveRow || wageNum > 0 || hasExplicitPartTimeWord) {
       return { isFullTime: false, ftHourlyWage: 0, ftMatchStatus: 'OUTSIDE_TENURE_SPOT' };
     }
     return { isFullTime: true, ftHourlyWage: FALLBACK_FT_WAGE, ftMatchStatus: 'FT_OUTSIDE_TENURE_ZERO_WAGE_10000' };
   }
 
-  // ★有給・欠勤行の場合、常勤マスタに無ければ一旦 false とし、特別対応医師や実働履歴から常勤/定期非常勤を精密判定させる
   if (isLeaveRow) {
     return { isFullTime: false, ftHourlyWage: 0, ftMatchStatus: 'LEAVE_PENDING_PROFILE' };
   }
 
-  if (wageNum === 0) {
+  // 時給0円でも「非常勤・定期非常勤・スポット」の明記がある場合は常勤フォールバックしない
+  if (wageNum === 0 && !hasExplicitPartTimeWord && raw.tp !== '定期') {
     return { isFullTime: true, ftHourlyWage: FALLBACK_FT_WAGE, ftMatchStatus: 'FT_UNLISTED_ZERO_WAGE_10000' };
   }
 
@@ -83,7 +84,8 @@ function classifySingleShiftRecord_(raw, ctx) {
     isScheduledRegular = !isShoteiKyushutsu && wageNum === 0;
   } else {
     const contractRules = [...parseRegularContractRules_(raw.rm), ...(spDoc ? spDoc.rules : [])];
-    if (contractRules.length > 0 || raw.tp === '定期' || ((isYukyu || isKekkin) && Boolean(spDoc))) {
+    const isExplicitRegularText = /定期非常勤|定期勤務/.test(allNotes);
+    if (contractRules.length > 0 || raw.tp === '定期' || isExplicitRegularText || ((isYukyu || isKekkin) && Boolean(spDoc))) {
       docType = '定期非常勤';
       const dow = new Date(raw.d).getDay();
       const matchedRule = contractRules.length === 0 || contractRules.some(r => r.dayOfWeek === dow && (!r.workplace || canonicalClinic.includes(r.workplace) || r.workplace.includes(canonicalClinic)));

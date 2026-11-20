@@ -1,7 +1,7 @@
 /**
  * ============================================================================
  * 03_2C_充足率_COO照合.gs
- * - 過去月シートが部分貼付（1日25シフト未満＝199行切れ等）の場合に、未貼付拠点を「終日30日不在(300h)」と誤判定しない保護ガードを搭載
+ * - ヶ/ケ表記揺れ（新百合ヶ丘・茅ヶ崎）の重複カウント防止 ＆ 過去月で稼働ゼロの未開院拠点を自動除外
  * ============================================================================
  */
 
@@ -147,10 +147,13 @@ function enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, startSt
     }
   }
 
+  // ★拠点名（info.name）で重複排除し、新百合ヶ丘・茅ヶ崎等のヶ/ケ別名による2重計上を防止
   const openPedClinics = [];
+  const seenClinicNames = new Set();
   for (const [key, info] of ctx.clinics.byName.entries()) {
-    if (key === '千葉NT') continue;
-    if (info.dept && info.dept !== '小児科') continue;
+    if (key === '千葉NT' || (info.dept && info.dept !== '小児科')) continue;
+    if (seenClinicNames.has(info.name)) continue;
+    seenClinicNames.add(info.name);
     openPedClinics.push(info);
   }
   if (openPedClinics.length === 0) return;
@@ -176,7 +179,6 @@ function enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, startSt
     const existing = dailyMap.get(dStr);
     if (existing && existing.pedReqMin > 0) continue;
 
-    // ★保護ガード：過去日で1日の確定シフトが25件未満（200行切り取りの不完全シート）の場合は「全拠点300h不在」誤算出を防ぐためスキップ
     const dayShiftCnt = shiftCountByDate.get(dStr) || 0;
     if (dayShiftCnt === 0 || (dStr < todayYmd && dayShiftCnt < 25)) continue;
 
@@ -186,7 +188,8 @@ function enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, startSt
 
     openPedClinics.forEach(cInfo => {
       if (cInfo.openDate && cInfo.openDate > dStr) return;
-      if (dStr < todayYmd && !cInfo.openDate && !activeClinicsInRange.has(cInfo.name)) return;
+      // 過去の完了期間において、期間中1件もシフトが存在しない拠点は当時未開院のため除外
+      if (dStr < todayYmd && !activeClinicsInRange.has(cInfo.name)) return;
 
       const closeMin = cInfo.name.includes('北葛西') ? 1200 : 1260;
       const slots = isSpecial ? [[600, 780], [900, 1140]] : [[540, 780], [900, closeMin]];

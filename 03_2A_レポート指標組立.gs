@@ -1,8 +1,8 @@
 /**
  * ============================================================================
  * 03_2A_レポート指標組立.gs
- * - 有給シフトの医師属性プロファイル判定（常勤 vs 定期非常勤を100%正確に分離）
- * - 定期非常勤の有給取得状況における『昨年度（同期間・通期）⇔ 今年度』比較集計を搭載
+ * - 開院日マスタ引用による月次「運営拠点数・1診必要時間数（当月 / 前月 / 昨年同月 / 翌月）」算出を追加
+ * - 199行切れの不完全月を自動検知し、誤った構成比表示やリテンション誤判定を防止
  * ============================================================================
  */
 
@@ -17,137 +17,59 @@ function compareByStandardAreaOrder_(areaA, areaB) {
 }
 
 /**
- * 全シフト履歴と常勤マスタを突き合わせ、指定日の有給・欠勤が「常勤」か「定期非常勤」かを厳密判定する関数を生成
- * - 有給行自体は時給0円で記録されるため、実働シフトの履歴（0円常勤実績 vs 有償非常勤実績）と常勤マスタから逆引きする
+ * ★『拠点名』マスタの「開院日」から、指定期間の運営拠点数・エリア別拠点数・1診標準必要時間を厳密算出
  */
-function buildLeaveDoctorCategoryResolver_(allShifts, ctx, resolveDocKey) {
-  const docWorkStats = new Map(); // docKey -> { ftWorkCnt, paidWorkCnt, regPartCnt }
+function calcMonthlyScaleByOpenDate_(ctx, startStr, endStr, allShiftsOpt) {
+  const seenNames = new Set();
+  const pedClinics = [];
+  for (const [key, info] of ctx.clinics.byName.entries()) {
+    if (key === '千葉NT' || (info.dept && info.dept !== '小児科')) continue;
+    if (seenNames.has(info.name)) continue;
+    seenNames.add(info.name);
+    pedClinics.push(info);
+  }
 
-  (allShifts || []).forEach(s => {
-    if (s.isYukyu || s.isKekkin) return;
-    const dk = resolveDocKey(s);
-    if (!docWorkStats.has(dk)) docWorkStats.set(dk, { ftWorkCnt: 0, paidWorkCnt: 0, regPartCnt: 0 });
-    const st = docWorkStats.get(dk);
-    if (s.docType === '常勤' && s.wageNum === 0) st.ftWorkCnt++;
-    else if (s.wageNum > 0) {
-      st.paidWorkCnt++;
-      if (s.docType === '定期非常勤') st.regPartCnt++;
+  // 開院日未記入の既存レガシー拠点か、まだ1件も稼働実績のない将来予定拠点かを判別
+  const everWorkedClinics = new Set();
+  (allShiftsOpt || []).forEach(s => {
+    if (!s.isYukyu && !s.isKekkin && s.canonicalClinic) everWorkedClinics.add(s.canonicalClinic);
+  });
+
+  const byAreaCount = { 'グループ全体': 0, '関東': 0, '関西': 0, '東京': 0, '神奈川': 0, '千葉': 0, '茨城': 0, '埼玉': 0 };
+  const openClinics = [];
+
+  pedClinics.forEach(c => {
+    const effOpen = c.openDate || (everWorkedClinics.has(c.name) ? '2000/01/01' : '2099/12/31');
+    if (effOpen <= endStr) {
+      openClinics.push({ name: c.name, area: c.area, openDate: c.openDate || '' });
+      resolveMacroAreasForClinicArea_(c.area).forEach(ma => {
+        byAreaCount[ma] = (byAreaCount[ma] || 0) + 1;
+      });
     }
   });
 
-  const ftMaster = (ctx && ctx.ftWages) ? ctx.ftWages : { byId: new Map(), byName: new Map() };
+  let req1stMin = 0;
+  for (let d = new Date(startStr); d <= new Date(endStr); d.setDate(d.getDate() + 1)) {
+    const dStr = Utilities.formatDate(d, 'Asia/Tokyo', 'yyyy/MM/dd');
+    const mmdd = dStr.slice(5);
+    const isSpecial = (mmdd === '12/31' || mmdd === '01/01' || mmdd === '01/02' || mmdd === '01/03');
+    pedClinics.forEach(c => {
+      const effOpen = c.openDate || (everWorkedClinics.has(c.name) ? '2000/01/01' : '2099/12/31');
+      if (effOpen > dStr) return;
+      req1stMin += isSpecial ? 420 : (c.name.includes('北葛西') ? 540 : 600);
+    });
+  }
 
-  return s => {
-    const cleanId = normalizeLicenseKeyForMaster_(s.id);
-    const recs = (cleanId && ftMaster.byId.get(cleanId)) || (!cleanId && s.normName ? ftMaster.byName.get(s.normName) : null);
-    if (recs && recs.length > 0) {
-      // 常勤マスタの在籍期間内なら常勤、在籍期間外（入職前・退職後の定期勤務等）なら定期非常勤
-      if (recs.some(r => s.d >= r.hireDate && s.d <= r.retireDate)) return 'FT';
-      return 'PART_REG';
-    }
-
-    const dk = resolveDocKey(s);
-    const st = docWorkStats.get(dk);
-    if (st) {
-      // 有償の非常勤勤務が中心で0円常勤シフトが無い医師の有給は「定期非常勤の有給」と確定
-      if (st.paidWorkCnt > 0 && st.ftWorkCnt === 0) return 'PART_REG';
-      if (st.ftWorkCnt > st.paidWorkCnt) return 'FT';
-    }
-
-    if (s.docType === '定期非常勤' || (ctx && ctx.specialDocs && ((cleanId && ctx.specialDocs.byId.get(cleanId)) || ctx.specialDocs.byName.get(s.normName)))) {
-      return 'PART_REG';
-    }
-    return 'FT';
-  };
-}
-
-/**
- * 期間内の有給・欠勤を「常勤」と「定期非常勤」に完全分離して集計
- */
-function summarizeLeaveInPeriod_(allShifts, startStr, endStr, resolveKey, resolveLeaveCat) {
-  let ftYukyuDays = 0, partYukyuDays = 0, kekkinDays = 0;
-  let partYukyuMin = 0, ftYukyuMin = 0;
-  const allDocSet = new Set(), partYukyuDocSet = new Set(), ftYukyuDocSet = new Set();
-  const seenDayDoc = new Set();
-
-  allShifts.forEach(s => {
-    if (s.d < startStr || s.d > endStr || (!s.isYukyu && !s.isKekkin)) return;
-    const dk = resolveKey(s);
-    const dayKey = `${s.d}_${dk}_${s.isKekkin ? 'K' : 'Y'}`;
-    if (seenDayDoc.has(dayKey)) return;
-    seenDayDoc.add(dayKey);
-
-    allDocSet.add(dk);
-    if (s.isKekkin) {
-      kekkinDays++;
-    } else {
-      const cat = resolveLeaveCat ? resolveLeaveCat(s) : (s.docType === '常勤' ? 'FT' : 'PART_REG');
-      const estMin = s.workMin > 0 ? s.workMin : 360;
-      if (cat === 'PART_REG') {
-        partYukyuDays++;
-        partYukyuMin += estMin;
-        partYukyuDocSet.add(dk);
-      } else {
-        ftYukyuDays++;
-        ftYukyuMin += estMin;
-        ftYukyuDocSet.add(dk);
-      }
-    }
-  });
-
-  const yukyuDays = ftYukyuDays + partYukyuDays;
   return {
-    totalDays: yukyuDays + kekkinDays,
-    yukyuDays,
-    ftYukyuDays,
-    partYukyuDays,
-    kekkinDays,
-    uu: allDocSet.size,
-    ftYukyuUu: ftYukyuDocSet.size,
-    partYukyuUu: partYukyuDocSet.size,
-    partYukyuHours: +(partYukyuMin / 60).toFixed(1),
-    ftYukyuHours: +(ftYukyuMin / 60).toFixed(1)
+    clinicCount: openClinics.length,
+    req1stHours: Math.round(req1stMin / 60),
+    byAreaCount,
+    openClinics
   };
 }
 
-/**
- * ★定期非常勤の有給取得：昨年度（同期間 ＆ 通期）⇔ 今年度 の比較サマリーを構築
- */
-function buildPartTimeYukyuFiscalComparison_(allShifts, cutoffDateStr, resolveKey, resolveLeaveCat) {
-  const y = Number(cutoffDateStr.slice(0, 4)), m = Number(cutoffDateStr.slice(5, 7));
-  const curFy = m >= 4 ? y : y - 1;
-  const prevFy = curFy - 1;
-
-  const curFyStart = `${curFy}/04/01`;
-  const prevFyStart = `${prevFy}/04/01`;
-  const prevFyFullEnd = `${curFy}/03/31`;
-  // 昨年度の同月日時点（例: 今年度が2026/04/01〜2026/11/18なら、昨年度同期は2025/04/01〜2025/11/18）
-  const prevSameCutoff = `${y - 1}${cutoffDateStr.slice(4)}`;
-
-  const calcMonths = (st, ed) => Math.max(1, ((new Date(ed).getTime() - new Date(st).getTime()) / (86400000 * 30.4375)));
-
-  const curYtd = summarizeLeaveInPeriod_(allShifts, curFyStart, cutoffDateStr, resolveKey, resolveLeaveCat);
-  const prevYtd = summarizeLeaveInPeriod_(allShifts, prevFyStart, prevSameCutoff, resolveKey, resolveLeaveCat);
-  const prevFull = summarizeLeaveInPeriod_(allShifts, prevFyStart, prevFyFullEnd, resolveKey, resolveLeaveCat);
-
-  const curMonths = calcMonths(curFyStart, cutoffDateStr);
-  return {
-    curFyLabel: `${curFy}年度(4/1~${cutoffDateStr.slice(5)})`,
-    prevFySameLabel: `${prevFy}年度同期(4/1~${prevSameCutoff.slice(5)})`,
-    prevFyFullLabel: `${prevFy}年度通期`,
-    curYtd,
-    prevYtd,
-    prevFull,
-    curMonthlyAvgDays: +(curYtd.partYukyuDays / curMonths).toFixed(1),
-    prevFullMonthlyAvgDays: +(prevFull.partYukyuDays / 12).toFixed(1),
-    diffYtdDays: curYtd.partYukyuDays - prevYtd.partYukyuDays,
-    diffYtdUu: curYtd.partYukyuUu - prevYtd.partYukyuUu
-  };
-}
-
-function convertFyStatsToWeeklyAvg_(fyMacroStats, fyStartStr, fyEndStr) {
-  const totalDays = Math.max(7, Math.round((new Date(fyEndStr).getTime() - new Date(fyStartStr).getTime()) / 86400000) + 1);
-  const weeksCount = totalDays / 7;
+function convertFyStatsToWeeklyAvg_(fyMacroStats, validDaysCount) {
+  const weeksCount = Math.max(1, validDaysCount / 7);
   const out = {};
 
   Object.keys(fyMacroStats || {}).forEach(area => {
@@ -195,8 +117,7 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
   const lyActStartStr = fmt(addDays(activityStart, -364)), lyActEndStr = fmt(addDays(activityEnd, -364));
 
   const fyYear = (activityEnd.getMonth() + 1) >= 4 ? activityEnd.getFullYear() : activityEnd.getFullYear() - 1;
-  const fyStartStr = `${fyYear}/04/01`;
-  const prevFyStartStr = `${fyYear - 1}/04/01`; // 昨年度4月からもロードして昨年度⇔今年度の有給比較を可能にする
+  const fyStartStr = `${fyYear}/04/01`, prevFyStartStr = `${fyYear - 1}/04/01`;
   const earliestLoadStr = [lyActStartStr, prevFyStartStr, '2025/04/01'].sort()[0];
 
   const allShifts = loadNormalizedShiftsInRange_(ctx, earliestLoadStr, horizonEnd);
@@ -225,11 +146,16 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
 
     curW.leaveDays = curLeave.totalDays;
     curW.yukyuDays = curLeave.yukyuDays;
+    curW.yukyuHours = curLeave.yukyuHours;
     curW.ftYukyuDays = curLeave.ftYukyuDays;
+    curW.ftYukyuHours = curLeave.ftYukyuHours;
     curW.partYukyuDays = curLeave.partYukyuDays;
+    curW.partYukyuHours = curLeave.partYukyuHours;
     curW.kekkinDays = curLeave.kekkinDays;
-    curW.leaveUu = curLeave.uu;
-    curW.lyLeaveDays = lyLeave.totalDays;
+    curW.kekkinHours = curLeave.kekkinHours;
+    curW.leaveUu = curLeave.yukyuUu;
+    curW.lyYukyuDays = lyLeave.yukyuDays;
+    curW.lyYukyuHours = lyLeave.yukyuHours;
     curW.lyPartYukyuDays = lyLeave.partYukyuDays;
     return curW;
   });
@@ -238,6 +164,7 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
   const lyTotalLeave4w = summarizeLeaveInPeriod_(allShifts, lyHorizonStart, lyHorizonEnd, resolveDocKey, resolveLeaveCat);
   const partYukyuFyComp = buildPartTimeYukyuFiscalComparison_(allShifts, horizonEnd, resolveDocKey, resolveLeaveCat);
   const absenceCrossMatrix = buildWeeklyAbsenceCrossMatrix_(weekFulfillment, allShifts, ctx, horizonStart, horizonEnd, 8);
+  const horizonLossAnalysis = buildHorizonLossAndFulfillmentAnalysis_(dailyMap, allShifts, ctx, horizonStart, horizonEnd, resolveDocKey, resolveLeaveCat);
 
   const isAppliedForNext4Weeks = (s, actSt, actEd, hSt, hEd) => {
     if (!s.isCountedAsApplication || s.d < hSt || s.d > hEd) return false;
@@ -256,8 +183,15 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
 
   const filterRange = (st, ed) => allShifts.filter(s => s.d >= st && s.d <= ed);
   const weeklyOps = buildMacroPeriodStatsFromShifts_(ctx, filterRange(actStartStr, actEndStr), actStartStr, actEndStr);
-  const fyRawOps = buildMacroPeriodStatsFromShifts_(ctx, filterRange(fyStartStr, actEndStr), fyStartStr, actEndStr);
-  const fyWeeklyAvgOps = convertFyStatsToWeeklyAvg_(fyRawOps, fyStartStr, actEndStr);
+
+  const fyCandidateShifts = filterRange(fyStartStr, actEndStr);
+  const fyDayCounts = new Map();
+  fyCandidateShifts.forEach(s => { if (!s.isYukyu && !s.isKekkin && s.dp === '小児科') fyDayCounts.set(s.d, (fyDayCounts.get(s.d) || 0) + 1); });
+  const validFyDates = new Set(Array.from(fyDayCounts.entries()).filter(([, cnt]) => cnt >= 25).map(([d]) => d));
+  const cleanFyShifts = fyCandidateShifts.filter(s => validFyDates.has(s.d));
+
+  const fyRawOps = buildMacroPeriodStatsFromShifts_(ctx, cleanFyShifts, fyStartStr, actEndStr);
+  const fyWeeklyAvgOps = convertFyStatsToWeeklyAvg_(fyRawOps, validFyDates.size || 7);
   const lyWeeklyOps = buildMacroPeriodStatsFromShifts_(ctx, filterRange(lyActStartStr, lyActEndStr), lyActStartStr, lyActEndStr);
   const recentFulfillment = summarizeFulfillmentForPeriod_(dailyMap, actStartStr, actEndStr, '直近7日', ctx, allShifts);
 
@@ -268,13 +202,13 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
     actStartStr, actEndStr,
     horizonStart, horizonEnd,
     horizonShort: `${horizonStart.slice(5)}~${horizonEnd.slice(5)}`,
-    fyPeriodLabel: `${fyYear}年度平均(4/1~${actEndStr.slice(5)})`,
+    fyPeriodLabel: `${fyYear}年度平均(有効${validFyDates.size}日)`,
     lyPeriodShort: `${lyActStartStr}~${lyActEndStr.slice(5)}`,
     activityPeriod: `${actStartStr} 〜 ${actEndStr}`,
     shortPeriodTitle: `${actStartStr}〜${actEndStr.slice(5)}`,
     loadedMonthlyYmList: ctx._lastLoadedMonthlyYmList || [],
     weekFulfillment,
-    totalLeave4w, lyTotalLeave4w, partYukyuFyComp,
+    totalLeave4w, lyTotalLeave4w, partYukyuFyComp, horizonLossAnalysis,
     absenceCrossMatrix, recentFulfillment,
     weeklyOps, fyWeeklyAvgOps, lyWeeklyOps,
     appSummary, lyAppSummary, cancelSummary, newFaces
@@ -303,13 +237,37 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
   const resolveDocKey = buildUnifiedDoctorKeyResolver_(allShifts);
   const resolveLeaveCat = buildLeaveDoctorCategoryResolver_(allShifts, ctx, resolveDocKey);
 
+  // ★開院日マスタ引用による運営拠点数・1診必要時間数の算出（当月 / 前月 / 昨年同月 / 翌月）
+  const scaleCur = calcMonthlyScaleByOpenDate_(ctx, mStart, mEnd, allShifts);
+  const scalePrev = calcMonthlyScaleByOpenDate_(ctx, prevMStart, prevMEnd, allShifts);
+  const scaleLy = calcMonthlyScaleByOpenDate_(ctx, lyStart, lyEnd, allShifts);
+  const scaleNext = calcMonthlyScaleByOpenDate_(ctx, nextMStart, nextMEnd, allShifts);
+
+  const lyNameSet = new Set(scaleLy.openClinics.map(c => c.name));
+  const newlyOpenedSinceLy = scaleCur.openClinics
+    .filter(c => !lyNameSet.has(c.name))
+    .sort((a, b) => (a.openDate || '').localeCompare(b.openDate || ''))
+    .map(c => c.openDate ? `${c.name}(${c.openDate.slice(2, 7)})` : c.name);
+
+  const scaleComparison = {
+    cur: scaleCur, prev: scalePrev, ly: scaleLy, next: scaleNext,
+    diffLyClinics: scaleCur.clinicCount - scaleLy.clinicCount,
+    diffLyReqHours: scaleCur.req1stHours - scaleLy.req1stHours,
+    diffLyReqPct: scaleLy.req1stHours > 0 ? +(((scaleCur.req1stHours - scaleLy.req1stHours) / scaleLy.req1stHours) * 100).toFixed(1) : 0,
+    diffPrevClinics: scaleCur.clinicCount - scalePrev.clinicCount,
+    diffPrevReqHours: scaleCur.req1stHours - scalePrev.req1stHours,
+    newlyOpenedSinceLy
+  };
+
   const dailyMap = loadDailyFulfillmentMapFromSheet_(ctx.ss);
   enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, mStart, nextMEnd);
   enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, lyStart, lyEnd);
 
-  const currentFulfillment = summarizeFulfillmentForPeriod_(dailyMap, mStart, mEnd, `${targetYm}（当月）`, ctx, allShifts);
-  const lyFulfillment = summarizeFulfillmentForPeriod_(dailyMap, lyStart, lyEnd, `${lyYm}（昨年）`, ctx, allShifts);
-  currentFulfillment.lyPedReqHours = lyFulfillment.pedReqHours;
+  const currentFulfillment = summarizeFulfillmentForPeriod_(dailyMap, mStart, mEnd, `${targetYm}（本年当月）`, ctx, allShifts);
+  const lyFulfillment = summarizeFulfillmentForPeriod_(dailyMap, lyStart, lyEnd, `${lyYm}（昨年同月）`, ctx, allShifts);
+  const nextFulfillment = summarizeFulfillmentForPeriod_(dailyMap, nextMStart, nextMEnd, `${nextYm}（翌月見込）`, ctx, allShifts);
+
+  currentFulfillment.lyPedReqHours = scaleLy.req1stHours || lyFulfillment.pedReqHours;
   currentFulfillment.lyPedRate = lyFulfillment.pedRate;
   currentFulfillment.lyPedGapHours = lyFulfillment.pedGapHours;
   currentFulfillment.lyFilled2ndHours = lyFulfillment.filled2ndHours;
@@ -317,14 +275,17 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
   currentFulfillment.lyCooReqHours = lyFulfillment.cooReqHours;
   currentFulfillment.lyCooFilledHours = lyFulfillment.cooFilledHours;
 
-  const nextFulfillment = summarizeFulfillmentForPeriod_(dailyMap, nextMStart, nextMEnd, `${nextYm}（翌月見込）`, ctx, allShifts);
   const dowBreakdown = summarizeFulfillmentByDayOfWeek_(dailyMap, mStart, mEnd);
   const topAbsenceCount = Number(ctx.settings.get('RANKING_TOP_ABSENCE_LIMIT') || 8);
   const clinicRanking = buildClinicFulfillmentRanking_(dailyMap, mStart, mEnd, topAbsenceCount, ctx, allShifts);
 
   const monthShifts = allShifts.filter(s => s.d >= mStart && s.d <= mEnd);
-  const monthApps = monthShifts.filter(s => s.isCountedAsApplication);
+  const prevMonthShifts = allShifts.filter(s => s.d >= prevMStart && s.d <= prevMEnd);
+  const lyMonthShifts = allShifts.filter(s => s.d >= lyStart && s.d <= lyEnd);
+  const isPrevIncomplete = prevMonthShifts.filter(s => !s.isYukyu && !s.isKekkin).length < 1000;
+  const isLyIncomplete = lyMonthShifts.filter(s => !s.isYukyu && !s.isKekkin).length < 1000;
 
+  const monthApps = monthShifts.filter(s => s.isCountedAsApplication);
   const appSummary = summarizeApplications_(monthApps, allShifts);
   const cancelSummary = summarizeCancellationsFromSheet_(ctx.ss, mStart, mEnd, mStart, mEnd, allShifts, ctx);
   const shiftOpsComparison = buildThreePeriodShiftOpsComparison_(
@@ -333,8 +294,9 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
     { ym: prevYm, start: prevMStart, end: prevMEnd },
     { ym: lyYm, start: lyStart, end: lyEnd }
   );
+  shiftOpsComparison.isPrevIncomplete = isPrevIncomplete;
+  shiftOpsComparison.isLyIncomplete = isLyIncomplete;
 
-  // 月次の有給内訳（当月 / 前月 / 昨年同月）＋ 昨年度⇔今年度の定期非常勤有給比較
   const leaveStats = {
     cur: summarizeLeaveInPeriod_(allShifts, mStart, mEnd, resolveDocKey, resolveLeaveCat),
     prev: summarizeLeaveInPeriod_(allShifts, prevMStart, prevMEnd, resolveDocKey, resolveLeaveCat),
@@ -353,13 +315,15 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
 
   const thresholdDays = Number(ctx.settings.get('RETURN_DOCTOR_THRESHOLD_DAYS') || 365);
   const newFaces = detectNewAndReturnDoctors_(allShifts, mStart, mEnd, thresholdDays, ctx.ledger, ctx);
-  const churnSigns = detectChurnSignDoctors_(allShifts, mEnd, ctx);
-  const freqChanges = detectFrequencyChangeDoctors_(allShifts, mStart, mEnd, prevMStart, prevMEnd, lyStart, lyEnd, ctx);
+  const churnSigns = isPrevIncomplete ? [] : detectChurnSignDoctors_(allShifts, mEnd, ctx);
+  const freqChanges = isPrevIncomplete
+    ? { increased: [], decreased: [], skippedNote: `先月(${prevYm})の確定シフト全件補完後に算出されます` }
+    : detectFrequencyChangeDoctors_(allShifts, mStart, mEnd, prevMStart, prevMEnd, lyStart, lyEnd, ctx);
 
   return {
     reportType: '月次報告', targetYm, prevYm, lyYm, nextYm, periodStr: `${mStart} 〜 ${mEnd}`,
     generatedAt: Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/MM/dd HH:mm'),
-    currentFulfillment, nextFulfillment, dowBreakdown, clinicRanking,
+    scaleComparison, currentFulfillment, lyFulfillment, nextFulfillment, dowBreakdown, clinicRanking,
     shiftOpsComparison, leaveStats, appSummary, cancelSummary,
     specialWage: { count: specialWageShifts.length, hours: specialWageHours },
     allowances, newFaces, churnSigns, freqChanges

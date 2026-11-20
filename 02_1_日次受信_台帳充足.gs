@@ -1,9 +1,7 @@
 /**
  * ============================================================================
- * 02_1_日次受信_台帳充足.gs
- * - Gmail上の過去10日分の『BQシフト状況パック』を古い順➔最新順で時系列比較し、
- *   未読のまま溜まっていた日次差分（消滅キャンセル・欠勤変更・時間短縮・移動）を完全復元
- * - mijyusoku側の『recentShiftDiffs』も『シフト差分記録』へ自動マージ
+ * 02_1_日次受信_台帳充足.gs（大容量アーカイブ 5,000行チャンク書込対応版）
+ * - 8ヶ月分（約32,000件）の一括補完パックでもAPI上限エラーにならない分割書込を搭載
  * ============================================================================
  */
 
@@ -14,6 +12,7 @@ function getDailySyncConfig_() {
 
     MAIL_QUERY_PASTED: 'subject:"【AI連携暗号化JSON】医師不在・シフト状況パック"',
     MAIL_QUERY_BQ: 'subject:"【AI連携暗号化JSON】BQシフト状況パック"',
+    MAIL_QUERY_ARCHIVE: 'subject:"【AI連携暗号化JSON】月次確定シフト補完パック"',
     MAIL_QUERY_FORM_EVENT: 'subject:"【AI連携暗号化JSON】医師採用・初回・お久しぶり報告パック"',
     MAIL_QUERY_COO_REQ: 'subject:"【AI連携暗号化JSON】COO2診要望リストパック"',
 
@@ -42,14 +41,17 @@ function runDailyPackSync_(isForce) {
     const ss = SpreadsheetApp.openById(cfg.AGENT_SS_ID);
     const props = PropertiesService.getScriptProperties();
 
-    console.log('=== 🔄 日次パック受信・時系列差分蓄積バッチ開始 ===');
+    console.log('=== 🔄 日次パック受信・アーカイブ補完・差分蓄積バッチ開始 ===');
     syncNewFormEventsToLedger_(ss, cfg);
     syncCooRequestPackToSheet_(ss, cfg, isForce);
+    syncMonthlyArchivePackMail_(ss, cfg, props, isForce);
 
-    // 1. 過去10日分のBQパックメールを古い順に走査し、日次差分（キャンセル・欠勤変更・移動）を漏れなく蓄積
+    if (isForce) {
+      cleanupAnomalousDiffRows_(ss, true);
+    }
+
     const latestBqData = syncChronologicalBqPacks_(ss, cfg, props, isForce);
 
-    // 2. 最新の医師不在パック（mijyusoku）取得 ＆ 前日差分マージ
     const pastedMeta = getLatestMailMetaForSync_(cfg.MAIL_QUERY_PASTED);
     const lastPastedId = props.getProperty('AGENT_LAST_PASTED_MSG_ID') || '';
     const hasNewPasted = Boolean(pastedMeta.id && (isForce || pastedMeta.id !== lastPastedId));
@@ -64,7 +66,7 @@ function runDailyPackSync_(isForce) {
       if (pastedMeta.id) props.setProperty('AGENT_LAST_PASTED_MSG_ID', pastedMeta.id);
     }
 
-    console.log('=== ✅ 日次パック受信・差分蓄積バッチ完了 ===');
+    console.log('=== ✅ 日次パック受信・アーカイブ補完・差分蓄積バッチ完了 ===');
   } catch (e) {
     console.error('❌ 日次バッチエラー: ' + e.message + '\n' + (e.stack || ''));
     logToAuditSheet_('ERROR', 'runDailyPackSync_', e.message);
@@ -74,15 +76,123 @@ function runDailyPackSync_(isForce) {
 }
 
 /**
- * 過去10日分のBQシフト状況パックを古い順（時系列順）に比較して『シフト差分記録』と最新スナップショットを更新
+ * 過去月の確定シフトを永続シート『月次確定補完アーカイブ』へ5,000行単位で安全にチャンク保存
  */
+function upsertMonthlyArchiveRecords_(ss, kakuteiItems, syncLabel) {
+  if (!Array.isArray(kakuteiItems) || kakuteiItems.length === 0) return;
+
+  const incomingByYm = new Map();
+  kakuteiItems.forEach(s => {
+    const d = normalizeYmdForAgent_(s.d);
+    if (!d) return;
+    const ym = d.slice(0, 7);
+    if (!incomingByYm.has(ym)) incomingByYm.set(ym, []);
+    incomingByYm.get(ym).push([
+      ym, d, s.cNo || '', s.c || '', s.dp || '小児科',
+      s.t || '', s.iv || s.t || '', s.n || '', s.id || '', s.w || '0',
+      s.uMax || 0, s.tp || '', s.ad || '', s.cd || '', s.rm || '', s.sc || '', syncLabel || ''
+    ]);
+  });
+
+  const validYms = new Set();
+  for (const [ym, rows] of incomingByYm.entries()) {
+    if (rows.length >= 1000) validYms.add(ym);
+  }
+  if (validYms.size === 0) return;
+
+  let sh = ss.getSheetByName('月次確定補完アーカイブ');
+  if (!sh) {
+    sh = ss.insertSheet('月次確定補完アーカイブ');
+    sh.getRange(1, 1, 1, 17).setValues([[
+      '対象年月', '勤務日', 'クリニックNo', 'クリニック名', '診療科',
+      '勤務時間', '実働区間', '医師名', '医籍番号', '時給合計',
+      '最大単価', '区分', '応募日', '作成日', '備考', 'スタッフコメント', '同期元'
+    ]]).setFontWeight('bold').setBackground('#1e3a8a').setFontColor('#ffffff');
+    sh.setFrozenRows(1);
+  }
+
+  const keptRows = [];
+  if (sh.getLastRow() >= 2) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, 17).getDisplayValues().forEach(r => {
+      const ym = String(r[0] || '').trim();
+      if (ym && !validYms.has(ym)) keptRows.push(r);
+    });
+  }
+
+  let finalRows = keptRows;
+  for (const ym of Array.from(validYms).sort()) {
+    finalRows = finalRows.concat(incomingByYm.get(ym));
+  }
+  finalRows.sort((a, b) => String(a[1]).localeCompare(String(b[1])));
+
+  if (sh.getLastRow() >= 2) {
+    sh.getRange(2, 1, sh.getLastRow() - 1, 17).clearContent();
+  }
+
+  if (finalRows.length > 0) {
+    const reqMaxRows = finalRows.length + 2;
+    if (sh.getMaxRows() < reqMaxRows) {
+      sh.insertRowsAfter(sh.getMaxRows(), reqMaxRows - sh.getMaxRows());
+    }
+    const CHUNK_SIZE = 5000;
+    for (let offset = 0; offset < finalRows.length; offset += CHUNK_SIZE) {
+      const chunk = finalRows.slice(offset, offset + CHUNK_SIZE);
+      sh.getRange(2 + offset, 1, chunk.length, 17).setValues(chunk);
+      SpreadsheetApp.flush();
+    }
+    _SHIFT_LOAD_MEM_CACHE = null;
+    console.log(`📚 『月次確定補完アーカイブ』を更新完了（総計 ${finalRows.length}行 ｜ 今回更新: ${Array.from(validYms).map(ym => `${ym}(${incomingByYm.get(ym).length}件)`).join(', ')}）`);
+  }
+}
+
+function syncMonthlyArchivePackMail_(ss, cfg, props, isForce) {
+  const meta = getLatestMailMetaForSync_(cfg.MAIL_QUERY_ARCHIVE);
+  if (!meta.id || !meta.msg) return;
+  const lastId = props.getProperty('AGENT_LAST_ARCHIVE_PACK_ID') || '';
+  if (!isForce && meta.id === lastId) return;
+
+  const pack = decryptBqMailMsg_(meta.msg, cfg);
+  if (pack && Array.isArray(pack.kakutei) && pack.kakutei.length > 0) {
+    upsertMonthlyArchiveRecords_(ss, pack.kakutei, 'ARCHIVE_61COL');
+    props.setProperty('AGENT_LAST_ARCHIVE_PACK_ID', meta.id);
+  }
+}
+
+function cleanupAnomalousDiffRows_(ss, resetRecentBqDiffs) {
+  const diffSheet = ss.getSheetByName('シフト差分記録');
+  if (!diffSheet || diffSheet.getLastRow() < 2) return;
+
+  const allRows = diffSheet.getRange(2, 1, diffSheet.getLastRow() - 1, 12).getDisplayValues();
+  const cutoff10d = Utilities.formatDate(new Date(Date.now() - 11 * 86400000), 'Asia/Tokyo', 'yyyy/MM/dd');
+
+  const countByDetectDate = new Map();
+  allRows.forEach(r => {
+    const d = normalizeYmdForAgent_(r[0]);
+    if (d && !String(r[11] || '').startsWith('MIJYUSOKU_')) {
+      countByDetectDate.set(d, (countByDetectDate.get(d) || 0) + 1);
+    }
+  });
+
+  const kept = allRows.filter(r => {
+    const detectD = normalizeYmdForAgent_(r[0]);
+    const uKey = String(r[11] || '');
+    if (uKey.startsWith('MIJYUSOKU_')) return true;
+    if ((countByDetectDate.get(detectD) || 0) >= 30) return false;
+    if (resetRecentBqDiffs && detectD >= cutoff10d) return false;
+    return true;
+  });
+
+  diffSheet.getRange(2, 1, diffSheet.getLastRow() - 1, 12).clearContent();
+  if (kept.length > 0) diffSheet.getRange(2, 1, kept.length, 12).setValues(kept);
+}
+
 function syncChronologicalBqPacks_(ss, cfg, props, isForce) {
-  const threads = GmailApp.search(`${cfg.MAIL_QUERY_BQ} newer_than:10d`, 0, 12);
+  const threads = GmailApp.search(`${cfg.MAIL_QUERY_BQ} newer_than:10d`, 0, 15);
   if (!threads || threads.length === 0) return null;
 
   const msgs = [];
   threads.forEach(th => th.getMessages().forEach(m => msgs.push(m)));
-  msgs.sort((a, b) => a.getDate().getTime() - b.getDate().getTime()); // 古い順
+  msgs.sort((a, b) => a.getDate().getTime() - b.getDate().getTime());
 
   let processedIds = [];
   try { processedIds = JSON.parse(props.getProperty('AGENT_PROCESSED_BQ_IDS_JSON') || '[]'); } catch (e) {}
@@ -96,9 +206,8 @@ function syncChronologicalBqPacks_(ss, cfg, props, isForce) {
     const msg = msgs[i];
     const msgId = String(msg.getId() || '');
     const isLast = (i === msgs.length - 1);
-
-    // 既に処理済みでも、次の未処理メールの「比較元（前日基準）」として必要な場合のみ復号する
     const nextNeedsPrev = (i + 1 < msgs.length) && !processedSet.has(String(msgs[i + 1].getId() || ''));
+
     if (processedSet.has(msgId) && !nextNeedsPrev && !isLast) continue;
 
     const bqData = decryptBqMailMsg_(msg, cfg);
@@ -107,7 +216,7 @@ function syncChronologicalBqPacks_(ss, cfg, props, isForce) {
     if (!processedSet.has(msgId)) {
       if (prevPackData) {
         detectAndRecordBqShiftChanges_(ss, bqData, prevPackData);
-      } else {
+      } else if (!isForce && msgs.length === 1) {
         detectAndRecordBqShiftChanges_(ss, bqData, null);
       }
       processedSet.add(msgId);
@@ -119,11 +228,30 @@ function syncChronologicalBqPacks_(ss, cfg, props, isForce) {
   }
 
   if (latestBqData && (newlyProcessedCount > 0 || isForce)) {
+    const now = new Date();
+    const curMonthStart = Utilities.formatDate(new Date(now.getFullYear(), now.getMonth(), 1), 'Asia/Tokyo', 'yyyy/MM/dd');
+    const pastItems = latestBqData.kakutei.filter(s => normalizeYmdForAgent_(s.d) < curMonthStart);
+    const currentAndFutureItems = latestBqData.kakutei.filter(s => normalizeYmdForAgent_(s.d) >= curMonthStart);
+
+    // 既にARCHIVE_61COLで61列完全版が入っている月を上書きしないよう、アーカイブ未登録の過去月のみBQから補完
+    if (pastItems.length > 0) {
+      const archSh = ss.getSheetByName('月次確定補完アーカイブ');
+      const existing61ColYms = new Set();
+      if (archSh && archSh.getLastRow() >= 2) {
+        const metaCols = archSh.getRange(2, 1, archSh.getLastRow() - 1, 17).getDisplayValues();
+        metaCols.forEach(r => { if (r[16] === 'ARCHIVE_61COL') existing61ColYms.add(r[0]); });
+      }
+      const neededPastItems = pastItems.filter(s => !existing61ColYms.has(normalizeYmdForAgent_(s.d).slice(0, 7)));
+      if (neededPastItems.length > 0) {
+        upsertMonthlyArchiveRecords_(ss, neededPastItems, latestBqData.generatedAt || 'BQ_PACK');
+      }
+    }
+
     completeMissingFirstWorkDateInLedger_(ss, latestBqData.kakutei);
-    saveBqSnapshotToSheet_(ss, latestBqData);
+    saveBqSnapshotToSheet_(ss, { ...latestBqData, kakutei: currentAndFutureItems });
+
     props.setProperty('AGENT_LAST_BQ_MSG_ID', String(msgs[msgs.length - 1].getId() || ''));
-    const keepIds = Array.from(processedSet).slice(-30);
-    props.setProperty('AGENT_PROCESSED_BQ_IDS_JSON', JSON.stringify(keepIds));
+    props.setProperty('AGENT_PROCESSED_BQ_IDS_JSON', JSON.stringify(Array.from(processedSet).slice(-30)));
   }
   return latestBqData;
 }

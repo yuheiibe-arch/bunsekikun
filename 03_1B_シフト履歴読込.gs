@@ -1,8 +1,7 @@
 /**
  * ============================================================================
- * 03_1B_シフト履歴読込.gs（61列 A〜BI 完全対応 ＆ 不完全月次シートのBQ自動補完版）
- * - 確定シフトシートの実構造（A〜BI列：業務内容[BB]・応募日[BH]・シフト作成日[BI]・時給1〜4[Z〜AC]）に完全対応
- * - 1,000件未満の部分貼付シート（199件タブ等）は日付ロックせず、BQ最新スナップショットで自動補完
+ * 03_1B_シフト履歴読込.gs
+ * - 確定シフトブックが199行切れの月は『月次確定補完アーカイブ』から4,000件規模の完全データを優先統合
  * ============================================================================
  */
 
@@ -67,9 +66,6 @@ function formatShiftSheetTimeHHMMFast_(rawStr) {
   return m ? `${('0' + m[1]).slice(-2)}:${m[2]}` : '';
 }
 
-/**
- * 終了時間1・終了時間2（中休み分割）がある場合は実分割時刻を使い、ない通し勤務は13:00-15:00で分割
- */
 function buildShiftIntervalsExact_(stStr, sp1Str, sp2Str, etStr) {
   if (sp1Str && sp2Str && sp1Str < sp2Str && stStr < sp1Str && sp2Str < etStr) {
     return `${stStr}-${sp1Str}/${sp2Str}-${etStr}`;
@@ -98,10 +94,47 @@ function loadNormalizedShiftsInRange_(ctx, minDateStr, maxDateStr) {
 
   const minYm = minDateStr.slice(0, 7), maxYm = maxDateStr.slice(0, 7);
   const rawList = [];
-  const completeMonthlyDates = new Set(); // ★1,000件以上の完全な月次シートの日付のみロック
+  const completeMonthlyDates = new Set();
   const loadedYmCountMap = new Map();
   const dedupShiftKeySet = new Set();
   const allWorkedHistoryTracker = [];
+
+  // ★Step 0: 母艦の『月次確定補完アーカイブ』に完全データ(1,000件以上)がある月を最優先でロード（199行切れタブの混入を防止）
+  const archSh = ctx.ss.getSheetByName('月次確定補完アーカイブ');
+  if (archSh && archSh.getLastRow() >= 2) {
+    const archVals = archSh.getRange(2, 1, archSh.getLastRow() - 1, 16).getDisplayValues();
+    const byYm = new Map();
+    archVals.forEach(r => {
+      const ym = String(r[0] || '').trim();
+      if (!ym || ym < minYm || ym > maxYm) return;
+      if (!byYm.has(ym)) byYm.set(ym, []);
+      byYm.get(ym).push(r);
+    });
+    for (const [ym, rows] of byYm.entries()) {
+      if (rows.length < 500) continue;
+      let added = 0;
+      rows.forEach(r => {
+        const d = normalizeYmdForAgent_(r[1]);
+        if (!d || d < minDateStr || d > maxDateStr) return;
+        const rawName = r[7].trim(), idStr = cleanLicenseIdStr_(r[8]);
+        const cStr = r[3].trim(), dpStr = (r[4] || '小児科').trim(), tStr = r[5].trim(), tpStr = r[11].trim();
+        if ((rawName || idStr) && tpStr !== '有給' && tpStr !== '欠勤' && !/有給|有休|欠勤/.test(cStr)) {
+          allWorkedHistoryTracker.push({ d, rawName, id: idStr });
+        }
+        const dedupKey = `${d}|${cStr}|${dpStr}|${idStr || normalizeDoctorNameForAgent_(rawName)}|${tStr}`;
+        if (dedupShiftKeySet.has(dedupKey)) return;
+        dedupShiftKeySet.add(dedupKey);
+        completeMonthlyDates.add(d);
+        rawList.push({
+          d, cNo: cleanCsvTokenStr_(r[2]), c: cStr, dp: dpStr, t: tStr, iv: (r[6] || tStr).trim(),
+          n: rawName, id: idStr, w: (r[9] || '0').replace(/,/g, '').trim(), uMax: Number(r[10] || 0),
+          tp: tpStr, ad: normalizeYmdForAgent_(r[12]), cd: normalizeYmdForAgent_(r[13]), rm: r[14].trim(), sc: r[15].trim()
+        });
+        added++;
+      });
+      if (added > 0) loadedYmCountMap.set(ym, added);
+    }
+  }
 
   const initCfg = getAgentInitConfig_();
   const bookList = [
@@ -119,7 +152,7 @@ function loadNormalizedShiftsInRange_(ctx, minDateStr, maxDateStr) {
     if ((loadedYmCountMap.get(targetYm) || 0) >= 1000) return 0;
 
     const lastRow = sh.getLastRow();
-    const lastCol = Math.min(65, sh.getLastColumn()); // ★BI列(61列目: シフト作成日)まで完全にカバー
+    const lastCol = Math.min(65, sh.getLastColumn());
     if (lastRow < 2 || lastCol < 15) return 0;
 
     const vals = sh.getRange(1, 1, lastRow, lastCol).getDisplayValues();
@@ -210,10 +243,7 @@ function loadNormalizedShiftsInRange_(ctx, minDateStr, maxDateStr) {
       added++;
     }
 
-    // ★1,000件以上の完全シートだった場合のみ日付ロック（199件の部分シートの場合は後続のBQスナップショットで不足分を補完）
-    if (added >= 1000) {
-      sheetDates.forEach(d => completeMonthlyDates.add(d));
-    }
+    if (added >= 1000) sheetDates.forEach(d => completeMonthlyDates.add(d));
     if (added > (loadedYmCountMap.get(targetYm) || 0)) loadedYmCountMap.set(targetYm, added);
     return added;
   };
@@ -223,10 +253,10 @@ function loadNormalizedShiftsInRange_(ctx, minDateStr, maxDateStr) {
     try {
       const candidates = [];
       openBookCached(ssId).getSheets().forEach(sh => {
+        const info = inferYearMonthAndPriorityFromSheetName_(sh.getName(), fiscalYear);
+        if (!info || info.ym < minYm || info.ym > maxYm || (loadedYmCountMap.get(info.ym) || 0) >= 1000) return;
         const rows = sh.getLastRow();
         if (rows < 50) return;
-        const info = inferYearMonthAndPriorityFromSheetName_(sh.getName(), fiscalYear);
-        if (!info || info.ym < minYm || info.ym > maxYm) return;
         candidates.push({ sh, ym: info.ym, priority: info.priority, rows });
       });
       candidates.sort((a, b) => {
@@ -238,20 +268,6 @@ function loadNormalizedShiftsInRange_(ctx, minDateStr, maxDateStr) {
       logToAuditSheet_('WARN', 'loadNormalizedShiftsInRange_', `確定シフト読込エラー(${ssId}): ${e.message}`);
     }
   });
-
-  const dsSheet = ctx.ss.getSheetByName('データソース');
-  if (dsSheet && dsSheet.getLastRow() >= 2) {
-    dsSheet.getRange(2, 1, dsSheet.getLastRow() - 1, 3).getDisplayValues().forEach(([ym, url, sName]) => {
-      const ymTrim = String(ym || '').trim();
-      if (!ymTrim || ymTrim < minYm || ymTrim > maxYm || (loadedYmCountMap.get(ymTrim) || 0) >= 1000) return;
-      const mId = String(url || '').match(/\/d\/([a-zA-Z0-9_-]+)/);
-      if (!mId) return;
-      try {
-        const sh = openBookCached(mId[1]).getSheetByName(String(sName || ymTrim).trim());
-        if (sh) readSingleMonthlySheet(sh, ymTrim);
-      } catch (e) {}
-    });
-  }
 
   const snapSheet = ctx.ss.getSheetByName('BQ最新スナップショット');
   if (snapSheet && snapSheet.getLastRow() >= 2) {

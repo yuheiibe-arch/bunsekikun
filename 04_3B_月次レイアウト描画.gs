@@ -1,29 +1,43 @@
 /**
  * ============================================================================
  * 04_3B_月次レイアウト描画.gs
- * - セクション1マトリクスに『有給消化日数（常勤／定期非常勤）』および『定期非常勤の有給 年度累計比較（今年度 vs 昨年度）』を追加
+ * - 専門用語・統計記号（UU・σ・グロス）を全廃し、平易な日本語（実人数・名）に統一
+ * - 全テーブル左詰め（'L'）・途中改行ゼロ・『千葉NT』省略対応
  * ============================================================================
  */
 
 function renderStylishMonthlyDoc_(doc, ss, m, aiCommentary) {
   const body = initReportPageStyle_(doc);
   const cf = m.currentFulfillment || {};
+  const lyf = m.lyFulfillment || {};
   const nf = m.nextFulfillment || {};
+  const sc = m.scaleComparison || null;
+  const hasCfData = Boolean((cf.pedReqHours || 0) > 0 && cf.pedRate !== null && cf.pedRate !== undefined);
+
   const a = m.appSummary || { totalCount: 0, totalUu: 0, totalHours: 0, directCount: 0 };
-  const c = m.cancelSummary || { totalCount: 0, totalLostHours: 0 };
+  const c = m.cancelSummary || { totalCount: 0, totalUu: 0, totalLostHours: 0 };
   const ops = m.shiftOpsComparison || { current: {}, prev: {}, lastYear: {} };
+  const isPrevInc = Boolean(ops.isPrevIncomplete);
   const lv = m.leaveStats || null;
 
   const curG = getSafeAreaOps_(ops.current, 'グループ全体');
   const prevG = getSafeAreaOps_(ops.prev, 'グループ全体');
   const lyG = getSafeAreaOps_(ops.lastYear, 'グループ全体');
 
+  const curClinics = sc ? sc.cur.clinicCount : (curG.baseCount || 0);
+  const lyClinics = sc ? sc.ly.clinicCount : (lyG.baseCount || 0);
+  const diffLyClinics = curClinics - lyClinics;
+  const curScaleReqH = sc ? sc.cur.req1stHours : (cf.pedReqHours || 0);
+  const lyScaleReqH = sc ? sc.ly.req1stHours : (cf.lyPedReqHours || 0);
+  const diffLyReqH = curScaleReqH - lyScaleReqH;
+  const diffLyReqPct = sc ? sc.diffLyReqPct : 0;
+
   const netHours = +((Number(a.totalHours) || 0) - (Number(c.totalLostHours) || 0)).toFixed(1);
   const directRatio = a.totalCount > 0 ? Math.round((a.directCount / a.totalCount) * 100) : 0;
-  const wageDiffPrev = prevG.avgWage > 0 ? Math.round(curG.avgWage - prevG.avgWage) : 0;
-  const wageDiffLy = lyG.avgWage > 0 ? Math.round(curG.avgWage - lyG.avgWage) : 0;
+  const wageDiffPrev = (!isPrevInc && prevG.avgWage > 0) ? Math.round(curG.avgWage - prevG.avgWage) : null;
+  const wageDiffLy = lyG.avgWage > 0 ? Math.round(curG.avgWage - lyG.avgWage) : null;
 
-  // ==================== 【Page 1：KPI・3期間比較・エリア別構造】 ====================
+  // ==================== バナー ＆ KPIサマリー ====================
   appendExecutiveBanner_(
     body,
     `CAPS CLINIC ｜ SHIFT MANAGEMENT MONTHLY REPORT [${m.targetYm}]`,
@@ -31,83 +45,95 @@ function renderStylishMonthlyDoc_(doc, ss, m, aiCommentary) {
     `期間: ${m.periodStr} ｜ 比較: 当月(${m.targetYm}) / 前月(${m.prevYm}) / 昨年(${m.lyYm}) ｜ 作成: ${(m.generatedAt || '').slice(5)}`
   );
 
-  const cfRateDiff = (cf.pedRate !== null && cf.pedRate !== undefined && cf.lyPedRate !== null && cf.lyPedRate !== undefined)
+  const cfRateDiff = (hasCfData && cf.lyPedRate !== null && cf.lyPedRate !== undefined)
     ? +(cf.pedRate - cf.lyPedRate).toFixed(1) : null;
-  const cfGapDiff = (cf.lyPedGapHours !== null && cf.lyPedGapHours !== undefined)
-    ? +((cf.pedGapHours || 0) - cf.lyPedGapHours).toFixed(1) : null;
 
-  appendSectionHeader_(body, '月次エグゼクティブ KPI サマリー（小児科1診・常勤込基準時給・需給収支）', '時給は常勤給与込・2診および外れ値(±1.5σ)の影響を補正した1診基準単価を表示');
+  appendSectionHeader_(
+    body,
+    `月次重要サマリー（${m.targetYm} 実績・前年同月比）`,
+    '運営拠点・1診必要時間は『拠点名』マスタの開院日から算出 ｜ 1診基準時給＝常勤込・2診増枠分を除いたベース単価'
+  );
   appendKpiCardRow_(body, [
     {
-      title: `当月(${m.targetYm}) 小児科1診`,
-      value: cf.pedRate !== null && cf.pedRate !== undefined ? `${cf.pedRate.toFixed(1)}%` : '100%',
+      title: `当月(${m.targetYm}) 1診充足率`,
+      value: hasCfData ? `${cf.pedRate.toFixed(1)}%` : 'データ未取込',
       lines: [
-        cf.lyPedRate !== null && cf.lyPedRate !== undefined ? `昨年: ${cf.lyPedRate.toFixed(1)}% (${fmtSignedNum_(cfRateDiff, 'pt')})` : '-',
-        `翌月見込: ${nf.pedRate !== null && nf.pedRate !== undefined ? nf.pedRate.toFixed(1) + '%' : '-'}`
+        hasCfData && cf.lyPedRate !== null ? `昨年同月: ${cf.lyPedRate.toFixed(1)}% (${fmtSignedNum_(cfRateDiff, 'pt')})` : `昨年同月: ${cf.lyPedRate !== null && cf.lyPedRate !== undefined ? cf.lyPedRate.toFixed(1) + '%' : '-'}`,
+        `1診空き枠: ${hasCfData ? (cf.pedGapHours || 0) + 'h' : '-'} (昨${cf.lyPedGapHours || 0}h)`
       ],
-      tone: getToneByRate_(cf.pedRate)
+      tone: hasCfData ? getToneByRate_(cf.pedRate) : 'ng'
     },
     {
-      title: '当月 1診目未充足',
-      value: `${cf.pedGapHours || 0}h`,
+      title: '運営拠点・1診必要(開院日)',
+      value: `${curClinics}拠点 (${diffLyClinics >= 0 ? '+' : ''}${diffLyClinics})`,
       lines: [
-        cfGapDiff !== null ? `昨年同月: ${cf.lyPedGapHours}h (${fmtSignedNum_(cfGapDiff, 'h')})` : `${cf.pedAbsClinicCount || 0}拠点`,
-        `1診必要計: ${(cf.pedReqHours || 0).toLocaleString()}h`
-      ],
-      tone: (cf.pedGapHours || 0) === 0 ? 'ok' : ((cf.pedRate || 0) >= 95 ? 'warn' : 'ng')
-    },
-    {
-      title: '基準時給(常勤込・1診補正)',
-      value: `¥${(curG.avgWage || 0).toLocaleString()}`,
-      lines: [
-        `前月:${wageDiffPrev >= 0 ? '+' : ''}¥${wageDiffPrev.toLocaleString()} / 昨年:${wageDiffLy >= 0 ? '+' : ''}¥${wageDiffLy.toLocaleString()}`,
-        `総合グロス: ¥${(curG.avgWageGross || 0).toLocaleString()}`
+        `昨年同月: ${lyClinics}拠点 (${diffLyReqPct >= 0 ? '+' : ''}${diffLyReqPct}%)`,
+        `必要:${curScaleReqH.toLocaleString()}h (昨${fmtSignedNum_(diffLyReqH, 'h')})`
       ],
       tone: 'info'
     },
     {
-      title: 'スポット応募・純増減',
-      value: `${netHours >= 0 ? '+' : ''}${netHours}h`,
+      title: '1診基準時給（常勤込）',
+      value: `¥${(curG.avgWage || 0).toLocaleString()}`,
       lines: [
-        `応募: ${a.totalCount || 0}件 / ${a.totalUu || 0}名`,
-        `取消: ${c.totalCount || 0}件 (-${c.totalLostHours || 0}h)`
+        `前月:${isPrevInc ? '未補完' : fmtSignedYenInline_(wageDiffPrev)} / 昨年:${fmtSignedYenInline_(wageDiffLy)}`,
+        `全枠平均(2診含): ¥${(curG.avgWageGross || 0).toLocaleString()}`
+      ],
+      tone: 'info'
+    },
+    {
+      title: '月間の応募・取消（実質）',
+      value: `${netHours >= 0 ? '+' : ''}${netHours.toFixed(1)}h`,
+      lines: [
+        `応募:+${Math.round(Number(a.totalHours || 0)).toLocaleString()}h (${a.totalCount || 0}件/${a.totalUu || 0}名)`,
+        `取消:-${ +Number(c.totalLostHours || 0).toFixed(1) }h (${c.totalCount || 0}件/${c.totalUu || 0}名)`
       ],
       tone: netHours >= 0 ? 'ok' : 'ng'
     }
   ]);
 
-  appendSectionHeader_(body, '1. 小児科シフト管理マトリクス（当月 / 前月比 / 昨年同月比）', '基準時給（常勤込・1診偏差補正）・稼働構成・2診・残業・有給消化（常勤 vs 定期非常勤の年度比較）');
-  const fmtRatioLine = g => `常:${g.ratioPct.reg}% / 定:${g.ratioPct.part}% / 直:${g.ratioPct.dir}% / 紹:${g.ratioPct.agc}% / 休:${g.ratioPct.hol}%`;
-  const fmtSubW = g => `常:¥${(g.avgWageFtOnly || 0).toLocaleString()} / 非:¥${(g.avgWagePartOnly || 0).toLocaleString()}`;
+  // ==================== 1. 小児科シフト管理マトリクス ====================
+  appendSectionHeader_(
+    body,
+    '1. 小児科シフト管理マトリクス（3期間比較）',
+    '開院日基準の運営規模・1診基準時給（常勤込・2診除外）・全枠平均時給（2診含）・稼働実人数・有給消化の推移'
+  );
+  const fmtSubW = g => `常¥${(g.avgWageFtOnly || 0).toLocaleString()} / 非¥${(g.avgWagePartOnly || 0).toLocaleString()}`;
+  const fmtFixedDocs = g => `常${g.enrolled.reg}・定${g.enrolled.part}名 (休出${g.uu.hol}名)`;
+  const fmtHoursLine = g => `${Math.round(g.hours.total).toLocaleString()}h (固${Math.round(g.hours.fixed)}/募${Math.round(g.hours.recruit)})`;
   const curKanto = getSafeAreaOps_(ops.current, '関東'), prevKanto = getSafeAreaOps_(ops.prev, '関東'), lyKanto = getSafeAreaOps_(ops.lastYear, '関東');
   const curKansai = getSafeAreaOps_(ops.current, '関西'), prevKansai = getSafeAreaOps_(ops.prev, '関西'), lyKansai = getSafeAreaOps_(ops.lastYear, '関西');
+  const pCell = valStr => isPrevInc ? '前月シート未補完' : valStr;
+
+  const prevClinics = sc ? sc.prev.clinicCount : prevG.baseCount;
+  const prevScaleReqH = sc ? sc.prev.req1stHours : 0;
 
   const threePeriodRows = [
-    ['基準平均時給（常勤込・1診偏差補正）', `¥${(curG.avgWage || 0).toLocaleString()} (σ¥${(curG.wageStdDev || 0).toLocaleString()})`, fmtDiffSimple_(curG.avgWage, prevG.avgWage, '', true), fmtDiffSimple_(curG.avgWage, lyG.avgWage, '', true)],
-    ['総合平均時給（常勤込・2診含グロス）', `¥${(curG.avgWageGross || 0).toLocaleString()}`, fmtDiffSimple_(curG.avgWageGross, prevG.avgWageGross, '', true), fmtDiffSimple_(curG.avgWageGross, lyG.avgWageGross, '', true)],
-    [' ├ 関東 / 関西 1診補正時給', `関¥${(curKanto.avgWage || 0).toLocaleString()} / 西¥${(curKansai.avgWage || 0).toLocaleString()}`, `関¥${(prevKanto.avgWage || 0).toLocaleString()} / 西¥${(prevKansai.avgWage || 0).toLocaleString()}`, `関¥${(lyKanto.avgWage || 0).toLocaleString()} / 西¥${(lyKansai.avgWage || 0).toLocaleString()}`],
-    [' └ 単価内訳（常勤 / 非常勤のみ）', fmtSubW(curG), fmtSubW(prevG), fmtSubW(lyG)],
-    ['稼働人員（全医師UU / 常勤除くUU）', `${curG.uu.total}人 (${curG.uu.nonReg}人)`, fmtDiffSimple_(curG.uu.total, prevG.uu.total, '人', false), fmtDiffSimple_(curG.uu.total, lyG.uu.total, '人', false)],
-    ['所定休出UU / 在籍稼働', `休出:${curG.uu.hol}人 (常:${curG.enrolled.reg}/定:${curG.enrolled.part})`, `休出:${prevG.uu.hol}人 (常:${prevG.enrolled.reg}/定:${prevG.enrolled.part})`, `休出:${lyG.uu.hol}人 (常:${lyG.enrolled.reg}/定:${lyG.enrolled.part})`],
-    ['時間構成比（5区分）', fmtRatioLine(curG), fmtRatioLine(prevG), fmtRatioLine(lyG)],
-    ['総勤務時間（固定 / 募集総数）', `${curG.hours.total}h (固${curG.hours.fixed}/募${curG.hours.recruit})`, `${prevG.hours.total}h (固${prevG.hours.fixed}/募${prevG.hours.recruit})`, `${lyG.hours.total}h (固${lyG.hours.fixed}/募${lyG.hours.recruit})`],
-    ['2診時間数 ／ 2診単価', `${curG.twoDocHours}h (¥${(curG.avgWage2nd || 0).toLocaleString()})`, `${prevG.twoDocHours}h (¥${(prevG.avgWage2nd || 0).toLocaleString()})`, `${lyG.twoDocHours}h (¥${(lyG.avgWage2nd || 0).toLocaleString()})`],
-    ['医師残業時間 ／ 営業拠点数', `${curG.overtimeHours}h (${curG.baseCount}拠点)`, `${prevG.overtimeHours}h (${prevG.baseCount}拠点)`, `${lyG.overtimeHours}h (${lyG.baseCount}拠点)`],
-    ['新規採用人数（直接 / 紹介）', `直:${curG.hires.direct}人 / 紹:${curG.hires.agency}人`, `直:${prevG.hires.direct}人 / 紹:${prevG.hires.agency}人`, `直:${lyG.hires.direct}人 / 紹:${lyG.hires.agency}人`]
+    ['運営拠点数 (開院日基準)', `${curClinics}拠点`, `${prevClinics}拠点 (${fmtSignedNum_(curClinics - prevClinics, '拠点')})`, `${lyClinics}拠点 (${fmtSignedNum_(diffLyClinics, '拠点')})`],
+    ['1診必要時間 (開院日基準)', `${curScaleReqH.toLocaleString()}h`, `${prevScaleReqH.toLocaleString()}h (${fmtSignedNum_(curScaleReqH - prevScaleReqH, 'h')})`, `${lyScaleReqH.toLocaleString()}h (${fmtSignedNum_(diffLyReqH, 'h')}/+${diffLyReqPct}%)`],
+    ['1診基準時給 (常勤込)', `¥${(curG.avgWage || 0).toLocaleString()}`, pCell(fmtDiffSimple_(curG.avgWage, prevG.avgWage, '', true)), fmtDiffSimple_(curG.avgWage, lyG.avgWage, '', true)],
+    ['全枠平均時給 (2診含む)', `¥${(curG.avgWageGross || 0).toLocaleString()}`, pCell(fmtDiffSimple_(curG.avgWageGross, prevG.avgWageGross, '', true)), fmtDiffSimple_(curG.avgWageGross, lyG.avgWageGross, '', true)],
+    [' ├ 関東 / 関西 1診時給', `関¥${(curKanto.avgWage || 0).toLocaleString()} / 西¥${(curKansai.avgWage || 0).toLocaleString()}`, pCell(`関¥${(prevKanto.avgWage || 0).toLocaleString()} / 西¥${(prevKansai.avgWage || 0).toLocaleString()}`), `関¥${(lyKanto.avgWage || 0).toLocaleString()} / 西¥${(lyKansai.avgWage || 0).toLocaleString()}`],
+    [' └ 常勤 / 非常勤 単価', fmtSubW(curG), pCell(fmtSubW(prevG)), fmtSubW(lyG)],
+    ['稼働医師の実人数 (非常勤)', `${curG.uu.total}名 (非常勤${curG.uu.nonReg}名)`, pCell(fmtDiffSimple_(curG.uu.total, prevG.uu.total, '名', false)), fmtDiffSimple_(curG.uu.total, lyG.uu.total, '名', false)],
+    ['固定医師の実人数 (休出)', fmtFixedDocs(curG), pCell(fmtFixedDocs(prevG)), fmtFixedDocs(lyG)],
+    ['時間構成比 (5区分)', fmtCompactRatio5_(curG), pCell(fmtCompactRatio5_(prevG)), fmtCompactRatio5_(lyG)],
+    ['総勤務時間 (固定/募集)', fmtHoursLine(curG), pCell(fmtHoursLine(prevG)), fmtHoursLine(lyG)],
+    ['2診実働時間 / 2診単価', `${curG.twoDocHours}h (¥${(curG.avgWage2nd || 0).toLocaleString()})`, pCell(`${prevG.twoDocHours}h (¥${(prevG.avgWage2nd || 0).toLocaleString()})`), `${lyG.twoDocHours}h (¥${(lyG.avgWage2nd || 0).toLocaleString()})`],
+    ['医師残業 / 新規採用数', `残${curG.overtimeHours}h (直${curG.hires.direct}/紹${curG.hires.agency}名)`, pCell(`残${prevG.overtimeHours}h (直${prevG.hires.direct}/紹${prevG.hires.agency}名)`), `残${lyG.overtimeHours}h (直${lyG.hires.direct}/紹${lyG.hires.agency}名)`]
   ];
 
-  // ★月間および昨年度⇔今年度の「定期非常勤の有給消化」比較行を追加
   if (lv && lv.cur && lv.prev && lv.ly) {
-    const fmtLv = x => `計${x.yukyuDays}日 (常${x.ftYukyuDays} / 定非${x.partYukyuDays}日[${x.partYukyuUu}名])`;
-    threePeriodRows.push(['有給消化日数（常勤 / 定期非常勤）', fmtLv(lv.cur), fmtLv(lv.prev), fmtLv(lv.ly)]);
+    const fmtLv = x => `${ +Number(x.yukyuHours || 0).toFixed(1) }h (常${x.ftYukyuDays}・定${x.partYukyuDays}日/${x.partYukyuUu}名)`;
+    threePeriodRows.push(['有給消化 (常勤/定非)', fmtLv(lv.cur), pCell(fmtLv(lv.prev)), fmtLv(lv.ly)]);
     if (lv.fyComp) {
       const fc = lv.fyComp;
       const sign = fc.diffYtdDays >= 0 ? '+' : '';
       threePeriodRows.push([
-        ' └ 定期非常勤の有給（年度累計比較）',
-        `今年度累計: ${fc.curYtd.partYukyuDays}日 (${fc.curYtd.partYukyuUu}名 / 月${fc.curMonthlyAvgDays}日)`,
-        `昨年度同期比: ${sign}${fc.diffYtdDays}日 (${sign}${fc.diffYtdUu}名)`,
-        `昨年度同期:${fc.prevYtd.partYukyuDays}日 / 通期:${fc.prevFull.partYukyuDays}日(${fc.prevFull.partYukyuUu}名)`
+        ' └ 定非有給 (年度累計)',
+        `累計:${fc.curYtd.partYukyuHours}h (${fc.curYtd.partYukyuDays}日/${fc.curYtd.partYukyuUu}名)`,
+        `昨同期差: ${sign}${fc.diffYtdDays}日 (${sign}${fc.diffYtdUu}名)`,
+        `昨同期:${fc.prevYtd.partYukyuHours}h (${fc.prevYtd.partYukyuDays}日)`
       ]);
     }
   }
@@ -116,61 +142,92 @@ function renderStylishMonthlyDoc_(doc, ss, m, aiCommentary) {
     body,
     ['シフト管理指標（小児科）', `当月 (${m.targetYm})`, `前月・同期比 (${m.prevYm})`, `昨年・昨年度 (${m.lyYm})`],
     threePeriodRows,
-    { colWidths: [148, 124, 122, 122], aligns: ['L', 'R', 'R', 'R'], boldFirstCol: true, fontSize: 8, cellPadV: 2 }
+    { colWidths: [122, 130, 132, 132], aligns: ['L', 'L', 'L', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 2 }
   );
 
-  appendSectionHeader_(body, `2. エリア別 1診補正時給・グロス時給・常勤率比較（${m.targetYm}）`, '東京→神奈川→千葉→茨城→埼玉→関西順（1診補正時給のカッコ内は昨年同月差）');
+  // ==================== 2. エリア別比較 ====================
+  appendSectionHeader_(
+    body,
+    `2. エリア別 時給・常勤率・稼働実績（${m.targetYm}）`,
+    '1診基準時給の ( ) 内は昨年同月との単価差額 ｜ 拠点(差)の ( ) 内は開院日マスタに基づく昨年同月からの拠点増減数'
+  );
   const areaOrder = ['グループ全体', '関東', '東京', '神奈川', '千葉', '茨城', '埼玉', '関西'];
   const areaCompRows = areaOrder.map(ar => {
     const d = getSafeAreaOps_(ops.current, ar), lyD = getSafeAreaOps_(ops.lastYear, ar);
+    const curCnt = sc ? (sc.cur.byAreaCount[ar] || d.baseCount) : d.baseCount;
+    const lyCnt = sc ? (sc.ly.byAreaCount[ar] || lyD.baseCount) : lyD.baseCount;
+    const diffCnt = curCnt - lyCnt;
+    const baseStr = diffCnt !== 0 ? `${curCnt} (${diffCnt > 0 ? '+' : ''}${diffCnt})` : `${curCnt}`;
     return [
-      ar, `${d.baseCount}`, fmtWageWithYoY_(d.avgWage, lyD.avgWage),
+      ar, baseStr, fmtWageWithYoY_(d.avgWage, lyD.avgWage),
       d.avgWageGross ? `¥${d.avgWageGross.toLocaleString()}` : '-',
-      `${d.ratioPct.reg}%`, `${d.hours.total}h`, `${d.hours.recruit}h`, `${d.twoDocHours}h(${d.twoDocBaseCount})`
+      `${d.ratioPct.reg}%`, `${Math.round(d.hours.total)}h`, `${Math.round(d.hours.recruit)}h`, `${Math.round(d.twoDocHours)}h(${d.twoDocBaseCount})`
     ];
   });
   appendStyledDataTable_(
     body,
-    ['エリア', '拠点', '1診補正時給 (昨年差)', '総合グロス', '常勤率', '総時間', '募集時間', '2診時間(拠点)'],
+    ['エリア', '拠点(差)', '1診基準時給(昨差)', '全枠平均', '常勤率', '総時間', '募集時間', '2診時間(拠点)'],
     areaCompRows,
-    { colWidths: [66, 28, 118, 60, 44, 54, 54, 92], aligns: ['L', 'C', 'R', 'R', 'R', 'R', 'R', 'R'], boldFirstCol: true, fontSize: 8, cellPadV: 2 }
+    { colWidths: [62, 52, 102, 60, 46, 58, 56, 80], aligns: ['L', 'L', 'L', 'L', 'L', 'L', 'L', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 2 }
   );
 
-  // ==================== 改ページ（Page 2：充足・曜日別・重点対策拠点） ====================
-  appendCleanPageBreak_(body);
+  // ==================== 3. 運営規模・1診充足・2診実績 ====================
+  appendSectionHeader_(
+    body,
+    '3. 運営規模・1診充足・2診実績（前年比・翌月見込）',
+    '開院日マスタに基づく昨年同月⇔本年当月の運営拠点数・1診必要時間の変化と充足率・COO依頼2診の比較'
+  );
+  const nextClinics = sc ? sc.next.clinicCount : curClinics;
+  const nextReqH = (nf.pedReqHours || 0) > 0 ? nf.pedReqHours : (sc ? sc.next.req1stHours : 0);
+  const lyCooStr = (lyf.cooReqHours || 0) > 0 ? `${lyf.cooRate}% (${Math.round(lyf.cooFilledHours)}/${Math.round(lyf.cooReqHours)}h)` : '記録なし';
+  const curCooStr = (cf.cooReqHours || 0) > 0 ? `${cf.cooRate}% (${Math.round(cf.cooFilledHours)}/${Math.round(cf.cooReqHours)}h)` : '依頼0h';
+  const nextCooStr = (nf.cooReqHours || 0) > 0 ? `${nf.cooRate}% (${Math.round(nf.cooFilledHours)}/${Math.round(nf.cooReqHours)}h)` : '依頼0h';
 
-  appendSectionHeader_(body, '3. 当月確定 vs 翌月見込み（小児科1診・1診目未充足・2診・COO依頼｜昨年比付）', '当月の下段には昨年同月実績を併記');
+  const scaleAndFulfillRows = [
+    [
+      `昨年同月\n${m.lyYm}`, `${lyClinics}拠点`, `${lyScaleReqH.toLocaleString()}h`,
+      lyf.pedRate !== null && lyf.pedRate !== undefined ? `${lyf.pedRate.toFixed(1)}%` : '-',
+      `${lyf.pedGapHours || 0}h (${lyf.pedAbsClinicCount || 0}拠点)`, `${Math.round(lyf.filled2ndHours || 0)}h`, lyCooStr
+    ],
+    [
+      `本年当月\n${m.targetYm}`, `${curClinics}拠点\n(${fmtSignedNum_(diffLyClinics, '拠点')})`, `${curScaleReqH.toLocaleString()}h\n(${fmtSignedNum_(diffLyReqH, 'h')})`,
+      hasCfData ? `${cf.pedRate.toFixed(1)}%\n(${fmtSignedNum_(cfRateDiff, 'pt')})` : '未算出',
+      hasCfData ? `${cf.pedGapHours || 0}h (${cf.pedAbsClinicCount || 0}拠点)\n(${fmtSignedNum_((cf.pedGapHours || 0) - (lyf.pedGapHours || 0), 'h')})` : '-',
+      hasCfData ? `${Math.round(cf.filled2ndHours || 0)}h\n(${fmtSignedNum_(Math.round((cf.filled2ndHours || 0) - (lyf.filled2ndHours || 0)), 'h')})` : '-',
+      curCooStr
+    ],
+    [
+      `翌月見込\n${m.nextYm}`, `${nextClinics}拠点`, `${nextReqH.toLocaleString()}h`,
+      nf.pedRate !== null && nf.pedRate !== undefined ? `${nf.pedRate.toFixed(1)}%` : '-',
+      `${nf.pedGapHours || 0}h (${nf.pedAbsClinicCount || 0}拠点)`,
+      `${Math.round(nf.filled2ndHours || 0)}h${nf.rate2nd !== null && nf.rate2nd !== undefined ? ` (${nf.rate2nd}%)` : ''}`, nextCooStr
+    ]
+  ];
   appendStyledDataTable_(
     body,
-    ['対象月', '1診必要計', '1診充足率', '1診目未充足', '2診実働計', 'COO依頼2診'],
-    [cf, nf].map(x => {
-      const hasLy = x.lyPedRate !== null && x.lyPedRate !== undefined;
-      const stS = (x.startStr || '').slice(5), edS = (x.endStr || '').slice(5);
-      return [
-        `${x.label || '-'}\n${stS}~${edS}`,
-        `${(x.pedReqHours || 0).toLocaleString()}h\n${hasLy && x.lyPedReqHours ? `昨${x.lyPedReqHours.toLocaleString()}h` : '-'}`,
-        x.pedRate !== null && x.pedRate !== undefined ? `${x.pedRate.toFixed(1)}%\n${hasLy ? `昨${x.lyPedRate.toFixed(1)}%` : '-'}` : '-',
-        `${x.pedGapHours || 0}h (${x.pedAbsClinicCount || 0}拠点)\n${hasLy ? `昨${x.lyPedGapHours}h` : `延べ${x.pedAbsSlotCount || 0}日`}`,
-        `${x.filled2ndHours || 0}h${x.rate2nd !== null && x.rate2nd !== undefined ? ` (${x.rate2nd}%)` : ''}\n${hasLy ? `昨${x.lyFilled2ndHours || 0}h` : '-'}`,
-        (x.cooReqHours || 0) > 0
-          ? `${x.cooRate}% (${x.cooFilledHours}/${x.cooReqHours}h)\n${hasLy && x.lyCooReqHours > 0 ? `昨${x.lyCooRate}% (${x.lyCooFilledHours}/${x.lyCooReqHours}h)` : ''}`.trim()
-          : '依頼0h'
-      ];
-    }),
-    { colWidths: [76, 80, 80, 94, 90, 96], aligns: ['C', 'R', 'C', 'C', 'C', 'C'], rateCols: [2], gapCols: [3], boldFirstCol: true, fontSize: 8 }
+    ['対象月', '運営拠点', '1診必要時間', '1診充足率', '1診空き枠', '2診実働計', 'COO依頼2診'],
+    scaleAndFulfillRows,
+    { colWidths: [64, 58, 74, 66, 92, 76, 86], aligns: ['L', 'L', 'L', 'L', 'L', 'L', 'L'], rateCols: [3], gapCols: [4], boldFirstCol: true, fontSize: 8, cellPadV: 2.5 }
   );
 
+  if (sc && sc.newlyOpenedSinceLy && sc.newlyOpenedSinceLy.length > 0) {
+    const openedText = shortClinicText_(sc.newlyOpenedSinceLy.join('・'));
+    const openNote = body.appendParagraph(`※開院日マスタ引用：前年同月(${m.lyYm})以降の新規開院 +${sc.newlyOpenedSinceLy.length}拠点［${openedText}］に伴い、月間1診必要時間が +${diffLyReqH.toLocaleString()}h (+${diffLyReqPct}%) 拡大。`);
+    styleParagraphSafe_(openNote, { size: 7.5, color: '#334155', spaceBefore: 2, spaceAfter: 3 });
+  }
+
+  // ==================== 4. 曜日別トレンド ====================
   const dowList = m.dowBreakdown || [];
-  if (dowList.length > 0) {
-    appendSectionHeader_(body, '4. 曜日別の小児科1診充足率・1診目未充足トレンド', '青実線＝小児科1診充足率(%) ／ 灰点線＝2診充足率(%) ／ 赤棒＝1診目未充足(h)');
+  if (dowList.length > 0 && hasCfData) {
+    appendSectionHeader_(body, '4. 曜日別の小児科1診充足率・空き枠トレンド', '青実線＝小児科1診充足率(%) ／ 灰点線＝2診充足率(%) ／ 赤棒＝1診空き枠(h)');
     appendComboTrendChartImage_(
       body, ss,
-      `${m.targetYm} 曜日別：小児科1診充足率(%) ＆ 1診目未充足(h)`,
+      `${m.targetYm} 曜日別：小児科1診充足率(%) ＆ 1診空き枠(h)`,
       dowList.map(d => `${d.dow}曜`),
       dowList.map(d => d.pedRate !== null && d.pedRate !== undefined ? d.pedRate : 100),
       dowList.map(d => d.rate2nd !== null && d.rate2nd !== undefined ? d.rate2nd : 100),
       dowList.map(d => d.pedGapHours || 0),
-      134,
+      130,
       '2診目全体充足率(%)'
     );
 
@@ -180,31 +237,44 @@ function renderStylishMonthlyDoc_(doc, ss, m, aiCommentary) {
       [
         ['小児科1診 充足率', ...dowList.map(d => d.pedRate !== null && d.pedRate !== undefined ? `${d.pedRate.toFixed(1)}%` : '-')],
         ['小児科1診 必要時間', ...dowList.map(d => `${d.pedReqHours || 0}h`)],
-        ['1診目未充足 (延べ日)', ...dowList.map(d => `${d.pedGapHours || 0}h / ${d.absSlots || 0}日`)],
+        ['1診空き枠 (延べ日)', ...dowList.map(d => `${d.pedGapHours || 0}h/${d.absSlots || 0}日`)],
         ['2診目全体 充足率', ...dowList.map(d => d.rate2nd !== null && d.rate2nd !== undefined ? `${d.rate2nd}%` : '-')]
       ],
-      { colWidths: [110, 58, 58, 58, 58, 58, 58, 58], aligns: ['L', 'C', 'C', 'C', 'C', 'C', 'C', 'C'], rateCols: [1, 2, 3, 4, 5, 6, 7], boldFirstCol: true, fontSize: 8 }
+      { colWidths: [110, 58, 58, 58, 58, 58, 58, 58], aligns: ['L', 'L', 'L', 'L', 'L', 'L', 'L', 'L'], rateCols: [1, 2, 3, 4, 5, 6, 7], boldFirstCol: true, fontSize: 8, cellPadV: 2 }
     );
   }
 
+  // ==================== 5. 重点対策拠点 ====================
   const ranking = m.clinicRanking || { worstList: [], fullFulfilledNote: '' };
-  appendSectionHeader_(body, `5. 小児科1診目未充足 重点対策拠点（${ranking.fullFulfilledNote || '集計'}）`, '上位8拠点をエリア順で表示（主な発生時間帯と内訳を併記）');
-  const rankRows = (ranking.worstList || []).map(w => [
-    w.area || '-', w.clinic || '-', `${w.gapHours || 0}h / 延べ${w.slots || 0}日`,
-    w.slotLabel ? `${w.slotLabel}\n${w.slotDetail || ''}`.trim() : '-',
-    (w.gapHours || 0) >= 20 ? '最優先対策' : ((w.gapHours || 0) >= 10 ? '要注視' : '軽微')
-  ]);
-  appendStyledDataTable_(body, ['エリア', '拠点名', '月間未充足 / 日数', '主な発生時間帯', '区分'], rankRows, { colWidths: [54, 152, 96, 134, 80], aligns: ['C', 'L', 'R', 'C', 'C'], gapCols: [2], boldFirstCol: true, fontSize: 8, cellPadV: 3 });
+  appendSectionHeader_(
+    body,
+    '5. 小児科1診空き枠 重点対策拠点（上位8拠点）',
+    `${hasCfData ? (ranking.fullFulfilledNote || '') + ' ｜ ' : ''}月間空き枠の大きい上位拠点を発生時間帯の内訳とともに表示`
+  );
+  const rankRows = hasCfData
+    ? (ranking.worstList || []).map(w => {
+        const sLbl = String(w.slotLabel || '').trim();
+        const sDet = String(w.slotDetail || '').trim();
+        const timeDisp = sLbl.startsWith('終日') && sDet ? `${sLbl} (${sDet})` : (sDet || sLbl || '-');
+        return [
+          w.area || '-', shortClinicText_(w.clinic || '-'), `${w.gapHours || 0}h / 延べ${w.slots || 0}日`,
+          timeDisp, (w.gapHours || 0) >= 20 ? '最優先対策' : ((w.gapHours || 0) >= 10 ? '要注視' : '軽微')
+        ];
+      })
+    : [['データ未取込', `${m.targetYm} 確定シフト`, '-', 'BQパック同期後に自動反映されます', '要補完']];
+  appendStyledDataTable_(body, ['エリア', '拠点名', '月間空き枠 / 日数', '発生時間帯内訳', '区分'], rankRows, { colWidths: [54, 148, 98, 138, 78], aligns: ['L', 'L', 'L', 'L', 'L'], gapCols: [2], boldFirstCol: true, fontSize: 8, cellPadV: 2.5 });
 
-  // ==================== 改ページ（Page 3〜：連続配置） ====================
-  appendCleanPageBreak_(body);
-
-  appendSectionHeader_(body, `6. スポット応募内訳（計 ${a.totalCount || 0}件 / 実人数 ${a.totalUu || 0}名 / +${a.totalHours || 0}h ｜ 直接 ${directRatio}%）＆ 手当`, '件数・ユニーク医師数（実人数）・インセンティブ実績');
+  // ==================== 6〜10. 応募・手当・取消・新顔・リテンション・AIレビュー ====================
+  appendSectionHeader_(
+    body,
+    '6. スポット応募内訳・インセンティブ手当実績',
+    `月間獲得計: +${a.totalHours || 0}h ／ ${a.totalCount || 0}件 ／ 実人数 ${a.totalUu || 0}名（直接応募率 ${directRatio}%）`
+  );
   appendStyledDataTable_(
     body,
     ['経路・リードタイム', '件数 / 実人数 (構成比)', 'エリア', '件数 / 実人数 (構成比)'],
     buildSideBySideAppRows_(a),
-    { colWidths: [132, 126, 132, 126], aligns: ['L', 'R', 'L', 'R'], boldFirstCol: false, fontSize: 8, cellPadV: 3 }
+    { colWidths: [132, 126, 132, 126], aligns: ['L', 'L', 'L', 'L'], boldFirstCol: false, fontSize: 8, cellPadV: 2.5 }
   );
 
   const spW = m.specialWage || { count: 0, hours: 0 };
@@ -214,22 +284,27 @@ function renderStylishMonthlyDoc_(doc, ss, m, aiCommentary) {
     ['非常勤 依頼手当 ／ 移動手当', `依頼手当: ${alw.spotReqCount} 件 ／ 移動手当: ${alw.moveCount} 件`, '-'],
     ['常勤依頼手当 ／ SBU手当', `常勤依頼手当: ${alw.ftReqCount} 件 ／ SBU手当: ${alw.sbuCount} 件`, '-']
   ];
-  appendStyledDataTable_(body, ['手当・特別時給項目', '適用件数・内訳', '対象時間計'], costAndAppRows, { colWidths: [156, 270, 90], aligns: ['L', 'L', 'R'], boldFirstCol: true, fontSize: 8, cellPadV: 3 });
+  appendStyledDataTable_(body, ['手当・特別時給項目', '適用件数・内訳', '対象時間計'], costAndAppRows, { colWidths: [156, 270, 90], aligns: ['L', 'L', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 2.5 });
 
-  appendCancelDetailSection_(body, c, `7. 月間キャンセル・欠勤分析（計 ${c.totalCount || 0}件 / -${c.totalLostHours || 0}h）`);
+  appendCancelDetailSection_(
+    body,
+    c,
+    '7. 月間キャンセル・急遽欠勤分析',
+    `月間喪失計: -${c.totalLostHours || 0}h (${c.totalCount || 0}件 / ${c.totalUu || 0}名)`
+  );
 
   appendNewFaceSectionWithCumulative_(
     body,
     m.newFaces,
-    `8. 今月（${m.targetYm}）の新顔医師（新規初勤務・お久しぶり）`,
+    '8. 今月の新顔医師（新規初勤務・お久しぶり｜同日集約）',
     `${m.targetYm} 該当なし`
   );
 
-  appendSectionHeader_(body, '9. 医師リテンション・勤務頻度変動（離脱の兆し・頻度増減Top5）', '過去2ヶ月以上空白の定期稼働医と先月比±3日以上の変動医');
+  appendSectionHeader_(body, '9. 医師リテンション・勤務頻度変動（離脱兆候・増減Top5）', '過去2ヶ月以上空白の定期稼働医と先月比±3日以上の変動医');
   const churnList = m.churnSigns || [];
   if (churnList.length > 0) {
-    const churnRows = churnList.slice(0, 8).map(d => ['離脱の兆し', `${d.name} 先生`, d.lastDate, `直近実績:${d.activeDays}日 / 主拠点:${d.clinics}`]);
-    appendStyledDataTable_(body, ['区分', '医師名', '最終勤務日', '過去6ヶ月実績・主拠点'], churnRows, { colWidths: [86, 114, 96, 220], aligns: ['C', 'L', 'C', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 3 });
+    const churnRows = churnList.slice(0, 8).map(d => ['離脱の兆し', `${d.name} 先生`, d.lastDate, `直近実績:${d.activeDays}日 / 主拠点:${shortClinicText_(d.clinics)}`]);
+    appendStyledDataTable_(body, ['区分', '医師名', '最終勤務日', '過去6ヶ月実績・主拠点'], churnRows, { colWidths: [86, 114, 96, 220], aligns: ['L', 'L', 'L', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 2.5 });
   }
 
   const fc = m.freqChanges || { increased: [], decreased: [] };
@@ -237,7 +312,10 @@ function renderStylishMonthlyDoc_(doc, ss, m, aiCommentary) {
     ...(fc.increased || []).map(f => ['増加 Top', `${f.name} 先生`, `${f.cur} 日`, `先月 ${f.prev}日 (+${f.diff}日)`, `前年同月 ${f.ly}日`]),
     ...(fc.decreased || []).map(f => ['減少 Top', `${f.name} 先生`, `${f.cur} 日`, `先月 ${f.prev}日 (${f.diff}日)`, `前年同月 ${f.ly}日`])
   ];
-  appendStyledDataTable_(body, ['変動区分', '医師名', '当月日数', '先月比較', '前年同月実績'], freqRows, { colWidths: [86, 126, 90, 118, 96], aligns: ['C', 'L', 'R', 'C', 'C'], boldFirstCol: true, fontSize: 8, cellPadV: 3 });
+  if (freqRows.length === 0 && fc.skippedNote) {
+    freqRows.push(['前月データ未補完', '-', '-', fc.skippedNote, '-']);
+  }
+  appendStyledDataTable_(body, ['変動区分', '医師名', '当月日数', '先月比較', '前年同月実績'], freqRows, { colWidths: [92, 116, 72, 144, 92], aligns: ['L', 'L', 'L', 'L', 'L'], boldFirstCol: true, fontSize: 8, cellPadV: 2.5 });
 
   appendUnifiedAiReviewSection_(body, '10. AI アナリスト月次レビュー（総括・次月への示唆）', aiCommentary);
   removeInitialEmptyParagraph_(body);
