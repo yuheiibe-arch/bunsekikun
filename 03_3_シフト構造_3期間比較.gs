@@ -1,8 +1,8 @@
 /**
  * ============================================================================
- * 03_3_シフト構造_3期間比較.gs（高速スイープライン演算版）
- * - 1,440分配列ループを廃止し、時刻境界点のみで1診基礎枠と2診増枠分を厳密分離（約50倍高速化・計算結果100%同一）
- * - 1診単価分布への ±1.5σ ウィンザー化偏差キャップにより、2診拠点や特別時給の外れ値ブレを抑制
+ * 03_3_シフト構造_3期間比較.gs（高速スイープライン演算 ＆ 排他実人数カウント版）
+ * - 稼働医師の実人数を「常勤医師 ＋ 定期非常勤医師 ＋ スポット非常勤医師 ＝ 合計」に100%一致するよう厳密分離
+ * - 常勤医師の休日出勤が非常勤人数や非常勤平均単価に混入しないよう分離
  * ============================================================================
  */
 
@@ -96,8 +96,9 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
       avgWage: 0, avgWageGross: 0, avgWageFtOnly: 0, avgWagePartOnly: 0, avgWage2nd: 0, wageStdDev: 0, ftFallbackCount: 0,
       _grossPaySum: 0, _grossWorkMin: 0, _ftPaySum: 0, _ftWorkMin: 0, _partPaySum: 0, _partWorkMin: 0,
       baseCount: 0, _openClinicSet: new Set(),
-      uu: { total: 0, nonReg: 0, reg: 0, part: 0, dir: 0, agc: 0, hol: 0 }, _uuDict: {},
-      enrolled: { reg: 0, part: 0 }, _enrReg: new Set(), _enrPart: new Set(),
+      uu: { total: 0, nonReg: 0, fullTime: 0, ftHol: 0, regPart: 0, spot: 0, spotDir: 0, spotAgc: 0, reg: 0, part: 0, dir: 0, agc: 0, hol: 0 },
+      _allDocs: new Set(), _ftDocs: new Set(), _ftHolDocs: new Set(), _regPartDocs: new Set(), _spotDirDocs: new Set(), _spotAgcDocs: new Set(),
+      enrolled: { reg: 0, part: 0 },
       hours: { total: 0, fixed: 0, recruit: 0, reg: 0, part: 0, dir: 0, agc: 0, hol: 0 },
       ratioPct: { reg: 0, part: 0, dir: 0, agc: 0, hol: 0 },
       twoDocHours: 0, twoDocBaseCount: 0, overtimeHours: 0,
@@ -105,8 +106,7 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
     };
   });
 
-  // ★全シフトの拠点×日データは1回だけ構築し、集計結果だけを親エリア（関東・グループ全体）へロールアップ（3重計算の廃止）
-  const globalDailyClinics = new Map(); // `${d}_${clinic}` -> { date, clinic, area, byDoc: Map }
+  const globalDailyClinics = new Map();
   const seenHireKeys = new Set();
   const scanLedgerList = mapObj => {
     for (const [, recList] of mapObj.entries()) {
@@ -129,7 +129,6 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
   scanLedgerList(ctx.ledger.byId);
   scanLedgerList(ctx.ledger.byName);
 
-  const priority = { hol: 5, reg: 4, part: 3, agc: 2, dir: 1 };
   const activeClinicsInPeriod = new Set();
 
   for (let idx = 0; idx < periodShifts.length; idx++) {
@@ -145,17 +144,14 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
     const docKey = resolveDocKey(s);
     const targetMacro = resolveMacroAreasForClinicArea_(s.area);
 
-    let effectivePay = 0, isFtCost = false;
+    let effectivePay = 0;
     if (s.docType === '常勤' && s.wageNum === 0) {
       const ftUnit = s.ftHourlyWage > 0 ? s.ftHourlyWage : 10000;
       effectivePay = Math.round(ftUnit * (s.workMin / 60));
-      isFtCost = true;
     } else if (s.wageNum > 0) {
       effectivePay = s.wageNum;
-      isFtCost = false;
     } else {
       effectivePay = Math.round(10000 * (s.workMin / 60));
-      isFtCost = true;
     }
     const isFallback10k = /10000$/.test(String(s.ftMatchStatus || ''));
 
@@ -186,18 +182,33 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
       if (isFallback10k) stObj.ftFallbackCount++;
       stObj._grossPaySum += effectivePay;
       stObj._grossWorkMin += s.workMin;
-      if (isFtCost) { stObj._ftPaySum += effectivePay; stObj._ftWorkMin += s.workMin; }
-      else { stObj._partPaySum += effectivePay; stObj._partWorkMin += s.workMin; }
+
+      // 常勤単価＝常勤通常勤務、非常勤単価＝純粋な非常勤（定期＋スポット、常勤休出を除く）
+      if (s.docType === '常勤' && !s.isShoteiKyushutsu) {
+        stObj._ftPaySum += effectivePay;
+        stObj._ftWorkMin += s.workMin;
+      } else if (s.docType !== '常勤') {
+        stObj._partPaySum += effectivePay;
+        stObj._partWorkMin += s.workMin;
+      }
 
       stObj.hours.total += s.workMin;
       stObj.hours[attr] += s.workMin;
-      if (!stObj._uuDict[docKey] || priority[attr] > priority[stObj._uuDict[docKey]]) stObj._uuDict[docKey] = attr;
-      if (attr === 'reg') stObj._enrReg.add(docKey);
-      if (attr === 'part') stObj._enrPart.add(docKey);
+
+      stObj._allDocs.add(docKey);
+      if (s.docType === '常勤') {
+        stObj._ftDocs.add(docKey);
+        if (attr === 'hol') stObj._ftHolDocs.add(docKey);
+      } else if (attr === 'part' || s.docType === '定期非常勤') {
+        stObj._regPartDocs.add(docKey);
+      } else if (attr === 'agc') {
+        stObj._spotAgcDocs.add(docKey);
+      } else {
+        stObj._spotDirDocs.add(docKey);
+      }
     }
   }
 
-  // ★各「拠点×日」を1回だけスイープライン計算し、該当エリアへ集計値を分配
   const areaSamples = {}, areaTwoDocMin = {}, areaTwoDocPay = {}, areaOvertimeMin = {}, areaTwoDocDays = {};
   macroAreas.forEach(ma => {
     areaSamples[ma] = []; areaTwoDocMin[ma] = 0; areaTwoDocPay[ma] = 0; areaOvertimeMin[ma] = 0; areaTwoDocDays[ma] = {};
@@ -226,7 +237,7 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
       const rate = docInfo.minSum > 0 ? (docInfo.paySum / (docInfo.minSum / 60)) : 10000;
       docEntries.push({ rate, ivs: mergedIvs });
     }
-    docEntries.sort((a, b) => a.rate - b.rate); // 低単価順（1人目＝1診基礎枠、2人目以降＝2診増枠分）
+    docEntries.sort((a, b) => a.rate - b.rate);
 
     let day1stMin = 0, day1stRateMinSum = 0, dayTwoDocMin = 0, dayTwoDocPaySum = 0;
 
@@ -297,10 +308,36 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
     d.avgWageFtOnly = d._ftWorkMin > 0 ? Math.round(d._ftPaySum / (d._ftWorkMin / 60)) : 0;
     d.avgWagePartOnly = d._partWorkMin > 0 ? Math.round(d._partPaySum / (d._partWorkMin / 60)) : 0;
 
-    Object.values(d._uuDict).forEach(tp => { d.uu.total++; d.uu[tp]++; });
-    d.uu.nonReg = d.uu.part + d.uu.dir + d.uu.agc + d.uu.hol;
-    d.enrolled.reg = d._enrReg.size;
-    d.enrolled.part = d._enrPart.size;
+    // ★排他分類（常勤 ＞ 定期非常勤 ＞ スポット非常勤）：合計が100%一致
+    let ftCnt = 0, regPartCnt = 0, spotCnt = 0, spotDirCnt = 0, spotAgcCnt = 0;
+    for (const docK of d._allDocs) {
+      if (d._ftDocs.has(docK)) {
+        ftCnt++;
+      } else if (d._regPartDocs.has(docK)) {
+        regPartCnt++;
+      } else {
+        spotCnt++;
+        if (d._spotAgcDocs.has(docK)) spotAgcCnt++;
+        else spotDirCnt++;
+      }
+    }
+    d.uu.total = d._allDocs.size;
+    d.uu.fullTime = ftCnt;
+    d.uu.ftHol = d._ftHolDocs.size;
+    d.uu.regPart = regPartCnt;
+    d.uu.spot = spotCnt;
+    d.uu.spotDir = spotDirCnt;
+    d.uu.spotAgc = spotAgcCnt;
+    d.uu.nonReg = regPartCnt + spotCnt; // 純粋な非常勤医師数（常勤休出を含まない）
+
+    // 互換フィールド維持
+    d.uu.reg = ftCnt;
+    d.uu.part = regPartCnt;
+    d.uu.dir = spotDirCnt;
+    d.uu.agc = spotAgcCnt;
+    d.uu.hol = d._ftHolDocs.size;
+    d.enrolled.reg = ftCnt;
+    d.enrolled.part = regPartCnt;
 
     const totalMin = d.hours.total;
     if (totalMin > 0) {
@@ -321,7 +358,8 @@ function buildMacroPeriodStatsFromShifts_(ctx, periodShifts, startStr, endStr) {
 
     delete d._grossPaySum; delete d._grossWorkMin; delete d._ftPaySum; delete d._ftWorkMin;
     delete d._partPaySum; delete d._partWorkMin; delete d._openClinicSet;
-    delete d._uuDict; delete d._enrReg; delete d._enrPart;
+    delete d._allDocs; delete d._ftDocs; delete d._ftHolDocs; delete d._regPartDocs;
+    delete d._spotDirDocs; delete d._spotAgcDocs;
   });
 
   return stats;

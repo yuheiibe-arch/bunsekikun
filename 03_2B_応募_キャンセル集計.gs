@@ -1,9 +1,8 @@
 /**
  * ============================================================================
  * 03_2B_応募_キャンセル集計.gs
- * - 医師名寄せキー解決（医籍番号×漢字氏名 Union-Find）
- * - スポット応募集計・キャンセル履歴＋日次シフト変動の統合集計
- * ※新顔医師・リテンション（離脱兆候・頻度変動）は 03_2B1_医師動向_リテンション.gs へ分離
+ * - 常勤医師の自動検知『部分キャンセル（時間短縮）』を除外し、常勤は履歴申請または欠勤変更のみを対象化
+ * - 『欠勤枠』等の非拠点レコードを完全除外
  * ============================================================================
  */
 
@@ -98,6 +97,20 @@ function summarizeApplications_(appShifts, allShiftsForKey) {
   };
 }
 
+function isRealClinicForCancel_(clinicLabel, ctxOpt) {
+  const base = String(clinicLabel || '').replace(/[（(].*?[）)]/g, '').trim();
+  if (!base || /^(欠勤|欠勤枠|有給|有休|休暇|休診|休館|研修|拠点未記載|不明|-|ー)$/.test(base)) return false;
+  if (ctxOpt && ctxOpt.clinics && ctxOpt.clinics.byName) {
+    if (ctxOpt.clinics.byName.has(base)) return true;
+    const norm = base.replace(/ヶ/g, 'ケ');
+    for (const k of ctxOpt.clinics.byName.keys()) {
+      if (k.replace(/ヶ/g, 'ケ') === norm) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 function buildDoctorCancelClassifier_(allShifts, ctx) {
   const resolveKey = buildUnifiedDoctorKeyResolver_(allShifts || []);
   const docProfiles = new Map();
@@ -125,7 +138,6 @@ function buildDoctorCancelClassifier_(allShifts, ctx) {
     const ftMaster = ctx && ctx.ftWages ? ctx.ftWages : null;
     const cleanId = normalizeLicenseKeyForMaster_(rawId);
     const ftRecs = ftMaster ? ((cleanId && ftMaster.byId.get(cleanId)) || ftMaster.byName.get(normName) || []) : [];
-    // 常勤判定も workD 時点の在籍期間を優先し、過去の非常勤キャンセルが常勤化後に常勤扱いされるのを防止
     const isActiveFt = ftRecs.length > 0
       ? ftRecs.some(r => workD >= r.hireDate && workD <= r.retireDate)
       : (Boolean(prof && prof.isFullTime && !prof.hasRegularHistory) || /常勤/.test(catHint || ''));
@@ -133,27 +145,29 @@ function buildDoctorCancelClassifier_(allShifts, ctx) {
     const srcMark = isAutoDiff ? ' [変動検知]' : '';
 
     if (isActiveFt) {
-      return { docCategory: '常勤', detailLabel: `常勤 (急遽欠勤)${srcMark}` };
+      return { docCategory: '常勤', detailLabel: `常勤 (急遽欠勤)${srcMark}`, inferredClinic: '', isFullTime: true };
     }
 
     const hasKekkinShift = /欠勤|定期/.test(diffType || '') || /定期/.test(catHint || '') || Boolean(prof && prof.kekkinDates.has(workD));
     const allRules = [...(prof ? prof.rules : []), ...(spDoc ? spDoc.rules : [])];
     const isRegularDoc = Boolean((prof && prof.hasRegularHistory) || allRules.length > 0 || /定期/.test(catHint || ''));
+    const dow = new Date(workD).getDay();
+    const ruleHit = allRules.find(r => r.dayOfWeek === dow && r.workplace);
+    const inferredClinic = ruleHit ? ruleHit.workplace : '';
 
     if (hasKekkinShift && isRegularDoc) {
-      const dow = new Date(workD).getDay();
       const cleanC = cleanClinicRawNameForLookup_(rawClinic);
       const matchesDay = allRules.length === 0 || allRules.some(r => r.dayOfWeek === dow && (!r.workplace || cleanC.includes(r.workplace) || r.workplace.includes(cleanC)));
       if (matchesDay || /欠勤/.test(diffType || '')) {
-        return { docCategory: '定期非常勤', detailLabel: `定期非常勤 (契約日欠勤)${srcMark}` };
+        return { docCategory: '定期非常勤', detailLabel: `定期非常勤 (契約日欠勤)${srcMark}`, inferredClinic, isFullTime: false };
       }
     }
     if (/欠勤/.test(diffType || '')) {
-      return { docCategory: '定期非常勤', detailLabel: `定期非常勤 (欠勤変更)${srcMark}` };
+      return { docCategory: '定期非常勤', detailLabel: `定期非常勤 (欠勤変更)${srcMark}`, inferredClinic, isFullTime: false };
     }
 
     const shortType = /部分/.test(diffType || '') ? '時間短縮' : '取消';
-    return { docCategory: 'スポット', detailLabel: `スポット (${shortType})${srcMark}` };
+    return { docCategory: 'スポット', detailLabel: `スポット (${shortType})${srcMark}`, inferredClinic, isFullTime: false };
   };
 }
 
@@ -178,7 +192,17 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
   const effDetectEnd = (isWeeklyMode && todayStr > detectEndStr) ? todayStr : detectEndStr;
 
   const registerCancelEvent = (detectD, workD, rawClinic, rawDept, rawDoc, rawId, diffType, lostMin, catHint, isAutoDiff) => {
-    const cLabel = formatAbsenceClinicLabel_(rawClinic, rawDept, ctxOpt);
+    const catInfo = classifyCancelDoc(workD, rawClinic, rawDoc, rawId, diffType, catHint, isAutoDiff);
+
+    // 常勤医師の自動検知「部分キャンセル（時間短縮＝面談・半休・シフト調整）」はキャンセル集計から除外
+    if (isAutoDiff && catInfo.isFullTime && !/欠勤/.test(diffType || '')) return;
+
+    let cLabel = formatAbsenceClinicLabel_(rawClinic, rawDept, ctxOpt);
+    if (!isRealClinicForCancel_(cLabel, ctxOpt) && !isAutoDiff && catInfo.inferredClinic) {
+      cLabel = formatAbsenceClinicLabel_(catInfo.inferredClinic, rawDept, ctxOpt);
+    }
+    if (!isRealClinicForCancel_(cLabel, ctxOpt)) return;
+
     const docTag = canonicalizeDoctorKanjiForMatch_(rawDoc) || rawId;
     const matchKey = `${workD}_${docTag}`;
     if (seenDayDocSet.has(matchKey)) return;
@@ -187,7 +211,6 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
 
     const daysBefore = Math.max(0, Math.round((new Date(workD).getTime() - new Date(detectD || workD).getTime()) / 86400000));
     const lostH = +(Math.max(30, lostMin) / 60).toFixed(1);
-    const catInfo = classifyCancelDoc(workD, rawClinic, rawDoc, rawId, diffType, catHint, isAutoDiff);
 
     res.totalCount++;
     res.totalLostHours = +(res.totalLostHours + lostH).toFixed(1);
@@ -214,7 +237,6 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
     res.details.push(`${workD}【${cLabel}】${rawDoc}先生 [${catInfo.detailLabel} / ${daysBefore}日前 / -${lostH.toFixed(1)}h]`);
   };
 
-  // Step 1: ベース台帳『シフトキャンセル履歴』を最優先採用
   const histList = (ctxOpt && Array.isArray(ctxOpt.cancelHistory)) ? ctxOpt.cancelHistory : [];
   histList.forEach(h => {
     if (workStartStr && workEndStr) {
@@ -226,14 +248,15 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
     registerCancelEvent(h.detectD, h.workD, h.clinic, h.dept, h.docName, h.id, '履歴申請', h.lostMin, `${h.catHint} ${h.reason}`, false);
   });
 
-  // Step 2: 『シフト差分記録』から履歴未登録の前日比キャンセル・欠勤変更を補完（逆比較の異常バッチは自動除外）
   const diffSh = ss.getSheetByName('シフト差分記録');
   if (diffSh && diffSh.getLastRow() >= 2) {
     const rawDiffs = diffSh.getRange(2, 1, diffSh.getLastRow() - 1, 12).getDisplayValues();
     const batchCountByDetect = new Map();
     rawDiffs.forEach(r => {
       const dd = normalizeYmdForAgent_(r[0]);
-      if (dd && !String(r[11] || '').startsWith('MIJYUSOKU_') && /キャンセル|欠勤/.test(String(r[8]))) {
+      const uKey = String(r[11] || '');
+      if (uKey.endsWith('_NEW_KEKKIN') || String(r[3] || '') === '1018' || /欠勤/.test(String(r[4] || ''))) return;
+      if (dd && !uKey.startsWith('MIJYUSOKU_') && /キャンセル|欠勤/.test(String(r[8]))) {
         batchCountByDetect.set(dd, (batchCountByDetect.get(dd) || 0) + 1);
       }
     });
@@ -243,8 +266,11 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
     const seenMoveSet = new Set();
     rawDiffs.forEach(r => {
       const detectD = normalizeYmdForAgent_(r[0]), workD = normalizeYmdForAgent_(r[1]);
+      const cNo = String(r[3] || '').trim(), rawClinic = String(r[4] || '').trim();
       const type = String(r[8] || '').trim(), uKey = String(r[11] || '');
       if (!workD) return;
+      if (uKey.endsWith('_NEW_KEKKIN') || cNo === '1018' || cNo === '1017') return;
+      if (!isRealClinicForCancel_(rawClinic, ctxOpt)) return;
       if (!uKey.startsWith('MIJYUSOKU_') && (batchCountByDetect.get(detectD) || 0) >= 30) return;
 
       if (workStartStr && workEndStr) {
@@ -255,7 +281,7 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
       }
 
       const rawDoc = String(r[6] || '').trim();
-      const cMatch = cleanClinicRawNameForLookup_(r[4]);
+      const cMatch = cleanClinicRawNameForLookup_(rawClinic);
       const docMatch = canonicalizeDoctorKanjiForMatch_(rawDoc);
       if (Array.isArray(allShiftsOpt) && !/部分/.test(type)) {
         const stillWorking = allShiftsOpt.some(s =>
@@ -267,7 +293,7 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
       }
 
       if (type === '移動') {
-        const mKey = `${workD}_${r[4]}_${rawDoc}`;
+        const mKey = `${workD}_${rawClinic}_${rawDoc}`;
         if (!seenMoveSet.has(mKey)) {
           seenMoveSet.add(mKey);
           const mLost = Number(r[9] || 0) > 0 ? Number(r[9]) : 180;
@@ -277,7 +303,7 @@ function summarizeCancellationsFromSheet_(ss, detectStartStr, detectEndStr, work
         return;
       }
       if (!/キャンセル|欠勤/.test(type)) return;
-      registerCancelEvent(detectD, workD, r[4], r[5], rawDoc, String(r[7] || '').trim(), type, Number(r[9] || 180), '', true);
+      registerCancelEvent(detectD, workD, rawClinic, r[5], rawDoc, String(r[7] || '').trim(), type, Number(r[9] || 180), '', true);
     });
   }
 

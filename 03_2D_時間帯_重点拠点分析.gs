@@ -1,7 +1,8 @@
 /**
  * ============================================================================
  * 03_2D_時間帯_重点拠点分析.gs
- * - 取消・常勤有給ともにユニーク日単位（日）で重複排除して集計
+ * - 年末年始（12/31〜1/3：10:00-19:00営業）の閉院時刻・営業時間スロットに完全対応
+ * - 月次重点対策拠点ランキングを「空き枠時間の大きい順（降順）」に統一
  * ============================================================================
  */
 
@@ -17,13 +18,21 @@ function buildShiftIntervalsIndexForRange_(allShifts, startStr, endStr, ctx) {
   return map;
 }
 
-function calcClinicDaySlotBreakdown_(dStr, cLabel, gapMin, ivList) {
+function calcClinicDaySlotBreakdown_(dStr, cLabel, gapMin, ivList, ctxOpt) {
   if (gapMin <= 0) return { amMin: 0, pmMin: 0, ntMin: 0, isFullDayGap: false };
 
-  const dObj = new Date(dStr);
-  const isSpecial = (dObj.getMonth() + 1 === 12 && dObj.getDate() === 31) || (dObj.getMonth() + 1 === 1 && dObj.getDate() <= 3);
-  const closeMin = cLabel.includes('北葛西') ? 1200 : 1260;
-  const sessions = isSpecial ? [[600, 780], [900, 1140]] : [[540, 780], [900, closeMin]];
+  let closeMin, sessions;
+  if (typeof getClinicRequiredTimeSlotsForDate_ === 'function') {
+    const slotCfg = getClinicRequiredTimeSlotsForDate_(dStr, cLabel, ctxOpt);
+    closeMin = slotCfg.closeMin;
+    sessions = slotCfg.slots;
+  } else {
+    const mmdd = String(dStr || '').slice(5, 10);
+    const isSpecial = (mmdd === '12/31' || mmdd === '01/01' || mmdd === '01/02' || mmdd === '01/03');
+    closeMin = isSpecial ? 1140 : (cLabel.includes('北葛西') ? 1200 : 1260);
+    sessions = isSpecial ? [[600, 780], [900, 1140]] : [[540, 780], [900, closeMin]];
+  }
+
   const fullDayReqMin = sessions.reduce((s, [a, b]) => s + (b - a), 0);
   const isFullDayGap = Math.abs(gapMin - fullDayReqMin) <= 15;
 
@@ -64,16 +73,23 @@ function calcClinicDaySlotBreakdown_(dStr, cLabel, gapMin, ivList) {
     const adjDur = b.dur * scale;
     if (b.e <= 780) { amMin += adjDur; return; }
     if (b.s <= 900 && b.e >= closeMin) {
-      const pmRatio = 180 / (closeMin - 900);
+      const pmSpan = Math.max(0, Math.min(closeMin, 1080) - 900);
+      const pmRatio = (closeMin > 900) ? (pmSpan / (closeMin - 900)) : 1;
       pmMin += adjDur * pmRatio;
       ntMin += adjDur * (1 - pmRatio);
       return;
     }
-    const wPm = Math.max(0, Math.min(b.e, 1080) - Math.max(b.s, 900));
+    const wAm = Math.max(0, Math.min(b.e, 780) - Math.max(b.s, 540));
+    const wPm = Math.max(0, Math.min(b.e, 1080) - Math.max(b.s, 780));
     const wNt = Math.max(0, Math.min(b.e, 1260) - Math.max(b.s, 1080));
-    if (wNt > wPm) ntMin += adjDur;
-    else if (wPm > wNt) pmMin += adjDur;
-    else { pmMin += adjDur / 2; ntMin += adjDur / 2; }
+    const wTot = wAm + wPm + wNt;
+    if (wTot > 0) {
+      amMin += adjDur * (wAm / wTot);
+      pmMin += adjDur * (wPm / wTot);
+      ntMin += adjDur * (wNt / wTot);
+    } else {
+      pmMin += adjDur;
+    }
   });
 
   return { amMin: Math.round(amMin), pmMin: Math.round(pmMin), ntMin: Math.round(ntMin), isFullDayGap };
@@ -174,7 +190,7 @@ function buildWeeklyAbsenceCrossMatrix_(weekFulfillment, allShifts, ctx, wStart,
     if (top) docPrimaryClinic.set(docK, top[0]);
   }
 
-  const yukyuDaysByClinic = new Map(); // clinic -> Set(date_docKey)
+  const yukyuDaysByClinic = new Map();
   allShifts.forEach(s => {
     if (s.d < wStart || s.d > wEnd || (!s.isYukyu && !s.isKekkin)) return;
     const docK = resolveKey(s);
@@ -185,7 +201,6 @@ function buildWeeklyAbsenceCrossMatrix_(weekFulfillment, allShifts, ctx, wStart,
     }
   });
 
-  // 差分記録の重複排除（同一勤務日・同一医師の複数レコードは1枠としてカウント）
   const cancelDaysByClinic = new Map();
   const diffSh = ctx.ss.getSheetByName('シフト差分記録');
   if (diffSh && diffSh.getLastRow() >= 2) {
@@ -210,8 +225,8 @@ function buildWeeklyAbsenceCrossMatrix_(weekFulfillment, allShifts, ctx, wStart,
     const factors = [];
     const cCnt = cancelDaysByClinic.has(clinic) ? cancelDaysByClinic.get(clinic).size : 0;
     const yCnt = yukyuDaysByClinic.has(clinic) ? yukyuDaysByClinic.get(clinic).size : 0;
-    if (cCnt > 0) factors.push(`取消${cCnt}日`);
-    if (yCnt > 0) factors.push(`常勤有給${yCnt}日`);
+    if (cCnt > 0) factors.push(`取消${cCnt}件`);
+    if (yCnt > 0) factors.push(`常勤有給${yCnt}件`);
     if (factors.length === 0) factors.push(tot.weeksActive >= 3 ? '固定枠不足・未応募' : '募集枠未充足');
 
     return {
@@ -229,8 +244,9 @@ function buildClinicFulfillmentRanking_(dailyMap, startStr, endStr, topLimit, ct
   const summary = summarizeFulfillmentForPeriod_(dailyMap, startStr, endStr, '月間', ctx, allShifts || []);
   const entries = Object.entries(summary.clinicMapObj || {}).filter(([k]) => !k.includes('内科'));
 
+  // 空き枠時間の大きい順（降順）のまま上位8拠点を出力
   const topEntries = entries
-    .sort((a, b) => b[1].hours - a[1].hours)
+    .sort((a, b) => (b[1].hours - a[1].hours) || compareByStandardAreaOrder_(a[1].area, b[1].area))
     .slice(0, topLimit)
     .map(([clinic, obj]) => ({
       clinic, area: obj.area, gapHours: obj.hours, slots: obj.slots,
@@ -238,6 +254,9 @@ function buildClinicFulfillmentRanking_(dailyMap, startStr, endStr, topLimit, ct
       slotDetail: `${formatCompact4wSlotTag_(obj.amHours, obj.pmHours, obj.ntHours)}h`
     }));
 
-  topEntries.sort((a, b) => compareByStandardAreaOrder_(a.area, b.area) || (b.gapHours - a.gapHours));
-  return { worstList: topEntries, fullFulfilledNote: entries.length === 0 ? '全拠点100%充足' : `不在発生 ${entries.length}拠点以外はすべて100%充足` };
+  return {
+    worstList: topEntries,
+    totalAbsenceClinics: entries.length,
+    fullFulfilledNote: entries.length === 0 ? '全拠点100%充足' : `不在発生 ${entries.length}拠点以外はすべて100%充足`
+  };
 }

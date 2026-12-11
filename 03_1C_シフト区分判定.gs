@@ -1,8 +1,8 @@
 /**
  * ============================================================================
  * 03_1C_シフト区分判定.gs
- * - 『常勤時給』マスタ（入職日〜退職日）による常勤⇔スポット切り分け
- * - 「定期非常勤」「非常勤」記載があるシフトが絶対に常勤へ誤分類されない明示ガードを搭載
+ * - シフト上の「休館・休診」行を破棄前に ctx._closedClinicDateSet へ記録し、休館日の誤不在計上を防止
+ * - 『常勤時給』マスタによる常勤判定・スポット応募からの常勤休出除外
  * ============================================================================
  */
 
@@ -37,7 +37,6 @@ function resolveFullTimeStatusForShift_(raw, normName, wageNum, ctx, isLeaveRow)
     return { isFullTime: false, ftHourlyWage: 0, ftMatchStatus: 'LEAVE_PENDING_PROFILE' };
   }
 
-  // 時給0円でも「非常勤・定期非常勤・スポット」の明記がある場合は常勤フォールバックしない
   if (wageNum === 0 && !hasExplicitPartTimeWord && raw.tp !== '定期') {
     return { isFullTime: true, ftHourlyWage: FALLBACK_FT_WAGE, ftMatchStatus: 'FT_UNLISTED_ZERO_WAGE_10000' };
   }
@@ -47,7 +46,25 @@ function resolveFullTimeStatusForShift_(raw, normName, wageNum, ctx, isLeaveRow)
 
 function classifySingleShiftRecord_(raw, ctx) {
   const rawNameStr = String(raw.n || '').trim();
-  if (/休館|勤務なし|医師不在|募集枠|ダミー|テスト/.test(rawNameStr)) return null;
+  const rawClinicStr = String(raw.c || '').trim();
+  const allHintStr = `${raw.tp || ''} ${raw.rm || ''} ${raw.sc || ''}`;
+
+  // 休館・休診レコードがある場合は、その日の該当拠点を「休館日」として記録してから除外する
+  if (/休館|休診/.test(rawNameStr) || /休館|休診/.test(rawClinicStr) || /休館日|施設休館|全館休館|正月休診/.test(allHintStr)) {
+    const dpTmp = (String(raw.dp || '').includes('内科') || rawClinicStr.includes('内科')) ? '内科' : '小児科';
+    if (dpTmp === '小児科' && raw.d) {
+      const cleanCTmp = cleanClinicRawNameForLookup_(rawClinicStr.replace(/[（(]?(休館|休診)[）)]?/g, ''));
+      const cInfoTmp = (raw.cNo && Number(raw.cNo) < 1000 && (ctx.clinics.byNoDept.get(`${Number(raw.cNo)}_小児科`) || ctx.clinics.byNoDept.get(`${raw.cNo}_小児科`)))
+        || ctx.clinics.byNameDept.get(`${cleanCTmp}_小児科`) || ctx.clinics.byName.get(cleanCTmp);
+      if (cInfoTmp) {
+        if (!ctx._closedClinicDateSet) ctx._closedClinicDateSet = new Set();
+        ctx._closedClinicDateSet.add(`${raw.d}_${cInfoTmp.name}`);
+      }
+    }
+    return null;
+  }
+
+  if (/勤務なし|医師不在|募集枠|ダミー|テスト/.test(rawNameStr)) return null;
 
   const normName = normalizeDoctorNameForAgent_(rawNameStr);
   if (!normName && !raw.id) return null;
@@ -55,7 +72,7 @@ function classifySingleShiftRecord_(raw, ctx) {
   const isYukyu = raw.tp === '有給' || /有給|有休|休暇/.test(raw.c) || raw.cNo === '1017';
   const isKekkin = raw.tp === '欠勤' || /欠勤/.test(raw.c) || raw.cNo === '1018';
   if (!isYukyu && !isKekkin) {
-    if (/バックアップ|院外|ワクチン|医師会|嘱託医|休館|研修/.test(raw.c) || (raw.cNo && Number(raw.cNo) >= 1000)) return null;
+    if (/バックアップ|院外|ワクチン|医師会|嘱託医|研修/.test(raw.c) || (raw.cNo && Number(raw.cNo) >= 1000)) return null;
     if (raw.dp && !/小児科|内科/.test(raw.dp)) return null;
   }
 
@@ -94,7 +111,8 @@ function classifySingleShiftRecord_(raw, ctx) {
   }
 
   const effectiveShoteiKyushutsu = ftInfo.isFullTime && !isYukyu && !isKekkin && (isShoteiKyushutsu || wageNum > 0);
-  const isCountedAsApplication = !isYukyu && !isKekkin && !isScheduledRegular;
+  const isCountedAsApplication = !isYukyu && !isKekkin && docType !== '常勤' && !isScheduledRegular;
+
   const useSpAsAgency = ctx.settings.get('USE_SPECIAL_DOCTOR_AS_AGENCY') !== 'FALSE';
   const agencyKwList = (ctx.settings.get('AGENCY_KEYWORDS') || 'MRT,MTR,エムスリー,m3,エムステージ,民間医局,マイナビ,Stylish,メディウェル').split(',').map(s => s.trim()).filter(Boolean);
   const isAgency = (useSpAsAgency && Boolean(spDoc))

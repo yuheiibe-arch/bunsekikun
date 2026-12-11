@@ -1,9 +1,8 @@
 /**
  * ============================================================================
  * 03_2A1_有給欠勤_曜日喪失分析.gs
- * - 有給・欠勤の医師属性判定（常勤 vs 定期非常勤の時系列分離）
- * - 期間内の有給・欠勤集計および定期非常勤の有給における昨年度⇔今年度比較
- * - 向こう4週間の「曜日別（月〜土・日祝）全体充足・有給率・欠勤率」＆「連休・要注意日」抽出
+ * - 有給集計に「常勤 vs 定期非常勤」および「平日 vs 土日祝」の件数・時間・実人数を完備
+ * - 曜日別マトリクス＆要注意日抽出にも常勤/定期非常勤の有給内訳を追加
  * ============================================================================
  */
 
@@ -55,11 +54,15 @@ function buildLeaveDoctorCategoryResolver_(allShifts, ctx, resolveDocKey) {
   };
 }
 
-function summarizeLeaveInPeriod_(allShifts, startStr, endStr, resolveKey, resolveLeaveCat) {
+function summarizeLeaveInPeriod_(allShifts, startStr, endStr, resolveKey, resolveLeaveCat, ctxOpt) {
   let ftYukyuDays = 0, partYukyuDays = 0, kekkinDays = 0;
   let partYukyuMin = 0, ftYukyuMin = 0, kekkinMin = 0;
+  let wkYukyuDays = 0, wkYukyuMin = 0, holYukyuDays = 0, holYukyuMin = 0;
+
   const allDocSet = new Set(), partYukyuDocSet = new Set(), ftYukyuDocSet = new Set(), kekkinDocSet = new Set();
+  const wkYukyuDocSet = new Set(), holYukyuDocSet = new Set();
   const seenDayDoc = new Set();
+  const holidaySet = (ctxOpt && ctxOpt.holidays) ? ctxOpt.holidays : new Set();
 
   allShifts.forEach(s => {
     if (s.d < startStr || s.d > endStr || (!s.isYukyu && !s.isKekkin)) return;
@@ -81,6 +84,14 @@ function summarizeLeaveInPeriod_(allShifts, startStr, endStr, resolveKey, resolv
       } else {
         ftYukyuDays++; ftYukyuMin += estMin; ftYukyuDocSet.add(dk);
       }
+
+      const dow = new Date(s.d).getDay();
+      const isWeHol = (dow === 0 || dow === 6 || holidaySet.has(s.d));
+      if (isWeHol) {
+        holYukyuDays++; holYukyuMin += estMin; holYukyuDocSet.add(dk);
+      } else {
+        wkYukyuDays++; wkYukyuMin += estMin; wkYukyuDocSet.add(dk);
+      }
     }
   });
 
@@ -92,22 +103,24 @@ function summarizeLeaveInPeriod_(allShifts, startStr, endStr, resolveKey, resolv
     totalDays: yukyuDays + kekkinDays,
     yukyuDays, yukyuHours, yukyuUu,
     ftYukyuDays, partYukyuDays,
+    wkYukyuDays, wkYukyuHours: +(wkYukyuMin / 60).toFixed(1), wkYukyuUu: wkYukyuDocSet.size,
+    holYukyuDays, holYukyuHours: +(holYukyuMin / 60).toFixed(1), holYukyuUu: holYukyuDocSet.size,
     kekkinDays, kekkinHours: +(kekkinMin / 60).toFixed(1), kekkinUu: kekkinDocSet.size,
     uu: allDocSet.size, ftYukyuUu: ftYukyuDocSet.size, partYukyuUu: partYukyuDocSet.size,
     partYukyuHours: +(partYukyuMin / 60).toFixed(1), ftYukyuHours: +(ftYukyuMin / 60).toFixed(1)
   };
 }
 
-function buildPartTimeYukyuFiscalComparison_(allShifts, cutoffDateStr, resolveKey, resolveLeaveCat) {
+function buildPartTimeYukyuFiscalComparison_(allShifts, cutoffDateStr, resolveKey, resolveLeaveCat, ctxOpt) {
   const y = Number(cutoffDateStr.slice(0, 4)), m = Number(cutoffDateStr.slice(5, 7));
   const curFy = m >= 4 ? y : y - 1, prevFy = curFy - 1;
   const curFyStart = `${curFy}/04/01`, prevFyStart = `${prevFy}/04/01`, prevFyFullEnd = `${curFy}/03/31`;
   const prevSameCutoff = `${y - 1}${cutoffDateStr.slice(4)}`;
   const calcMonths = (st, ed) => Math.max(1, ((new Date(ed).getTime() - new Date(st).getTime()) / (86400000 * 30.4375)));
 
-  const curYtd = summarizeLeaveInPeriod_(allShifts, curFyStart, cutoffDateStr, resolveKey, resolveLeaveCat);
-  const prevYtd = summarizeLeaveInPeriod_(allShifts, prevFyStart, prevSameCutoff, resolveKey, resolveLeaveCat);
-  const prevFull = summarizeLeaveInPeriod_(allShifts, prevFyStart, prevFyFullEnd, resolveKey, resolveLeaveCat);
+  const curYtd = summarizeLeaveInPeriod_(allShifts, curFyStart, cutoffDateStr, resolveKey, resolveLeaveCat, ctxOpt);
+  const prevYtd = summarizeLeaveInPeriod_(allShifts, prevFyStart, prevSameCutoff, resolveKey, resolveLeaveCat, ctxOpt);
+  const prevFull = summarizeLeaveInPeriod_(allShifts, prevFyStart, prevFyFullEnd, resolveKey, resolveLeaveCat, ctxOpt);
 
   return {
     curFyLabel: `${curFy}年度(4/1~${cutoffDateStr.slice(5)})`,
@@ -210,6 +223,8 @@ function buildHorizonLossAndFulfillmentAnalysis_(dailyMap, allShifts, ctx, start
       gap1stH: toH(gap1),
       yukyuH: toH(yMin),
       yukyuUu: sum('yukyuUu'),
+      ftYukyuCnt: sum('ftYukyuUu'),
+      partYukyuCnt: sum('partYukyuUu'),
       yukyuRate: toPct(yMin, potFix),
       kekkinH: toH(kMin),
       kekkinUu: sum('kekkinUu'),
@@ -240,6 +255,8 @@ function buildHorizonLossAndFulfillmentAnalysis_(dailyMap, allShifts, ctx, start
         potFixedH: toH(r.potentialFixedMin),
         yukyuH: toH(r.yukyuMin),
         yukyuUu: r.yukyuUu,
+        ftYukyuUu: r.ftYukyuUu,
+        partYukyuUu: r.partYukyuUu,
         yukyuRate: toPct(r.yukyuMin, r.potentialFixedMin),
         kekkinH: toH(r.kekkinMin),
         kekkinUu: r.kekkinUu,

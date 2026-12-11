@@ -1,8 +1,8 @@
 /**
  * ============================================================================
  * 03_2A_レポート指標組立.gs
- * - 開院日マスタ引用による月次「運営拠点数・1診必要時間数（当月 / 前月 / 昨年同月 / 翌月）」算出を追加
- * - 199行切れの不完全月を自動検知し、誤った構成比表示やリテンション誤判定を防止
+ * - 月次の重点対策拠点表示件数を「上位8拠点」へ統一
+ * - 翌月見込の2診実働時間も当月・昨年と同じ小児科純2診重複時間（スイープライン計算）に統一
  * ============================================================================
  */
 
@@ -16,9 +16,6 @@ function compareByStandardAreaOrder_(areaA, areaB) {
   return (idxA === -1 ? 99 : idxA) - (idxB === -1 ? 99 : idxB);
 }
 
-/**
- * ★『拠点名』マスタの「開院日」から、指定期間の運営拠点数・エリア別拠点数・1診標準必要時間を厳密算出
- */
 function calcMonthlyScaleByOpenDate_(ctx, startStr, endStr, allShiftsOpt) {
   const seenNames = new Set();
   const pedClinics = [];
@@ -29,7 +26,6 @@ function calcMonthlyScaleByOpenDate_(ctx, startStr, endStr, allShiftsOpt) {
     pedClinics.push(info);
   }
 
-  // 開院日未記入の既存レガシー拠点か、まだ1件も稼働実績のない将来予定拠点かを判別
   const everWorkedClinics = new Set();
   (allShiftsOpt || []).forEach(s => {
     if (!s.isYukyu && !s.isKekkin && s.canonicalClinic) everWorkedClinics.add(s.canonicalClinic);
@@ -81,7 +77,12 @@ function convertFyStatsToWeeklyAvg_(fyMacroStats, validDaysCount) {
       hours: {
         total: +(src.hours.total / weeksCount).toFixed(1),
         fixed: +(src.hours.fixed / weeksCount).toFixed(1),
-        recruit: +(src.hours.recruit / weeksCount).toFixed(1)
+        recruit: +(src.hours.recruit / weeksCount).toFixed(1),
+        reg: +((src.hours.reg || 0) / weeksCount).toFixed(1),
+        part: +((src.hours.part || 0) / weeksCount).toFixed(1),
+        dir: +((src.hours.dir || 0) / weeksCount).toFixed(1),
+        agc: +((src.hours.agc || 0) / weeksCount).toFixed(1),
+        hol: +((src.hours.hol || 0) / weeksCount).toFixed(1)
       },
       twoDocHours: +(src.twoDocHours / weeksCount).toFixed(1),
       overtimeHours: +(src.overtimeHours / weeksCount).toFixed(1),
@@ -131,8 +132,8 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
   const weekFulfillment = weeks.map(w => {
     const curW = summarizeFulfillmentForPeriod_(dailyMap, w.start, w.end, w.label, ctx, allShifts);
     const lyW = summarizeFulfillmentForPeriod_(dailyMap, w.lyStart, w.lyEnd, `${w.label}(前年)`, ctx, allShifts);
-    const curLeave = summarizeLeaveInPeriod_(allShifts, w.start, w.end, resolveDocKey, resolveLeaveCat);
-    const lyLeave = summarizeLeaveInPeriod_(allShifts, w.lyStart, w.lyEnd, resolveDocKey, resolveLeaveCat);
+    const curLeave = summarizeLeaveInPeriod_(allShifts, w.start, w.end, resolveDocKey, resolveLeaveCat, ctx);
+    const lyLeave = summarizeLeaveInPeriod_(allShifts, w.lyStart, w.lyEnd, resolveDocKey, resolveLeaveCat, ctx);
 
     curW.lyPeriodShort = `${w.lyStart.slice(5)}~${w.lyEnd.slice(5)}`;
     curW.lyPedReqHours = lyW.pedReqHours;
@@ -147,10 +148,17 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
     curW.leaveDays = curLeave.totalDays;
     curW.yukyuDays = curLeave.yukyuDays;
     curW.yukyuHours = curLeave.yukyuHours;
+    curW.yukyuUu = curLeave.yukyuUu;
     curW.ftYukyuDays = curLeave.ftYukyuDays;
     curW.ftYukyuHours = curLeave.ftYukyuHours;
+    curW.ftYukyuUu = curLeave.ftYukyuUu;
     curW.partYukyuDays = curLeave.partYukyuDays;
     curW.partYukyuHours = curLeave.partYukyuHours;
+    curW.partYukyuUu = curLeave.partYukyuUu;
+    curW.wkYukyuDays = curLeave.wkYukyuDays;
+    curW.wkYukyuUu = curLeave.wkYukyuUu;
+    curW.holYukyuDays = curLeave.holYukyuDays;
+    curW.holYukyuUu = curLeave.holYukyuUu;
     curW.kekkinDays = curLeave.kekkinDays;
     curW.kekkinHours = curLeave.kekkinHours;
     curW.leaveUu = curLeave.yukyuUu;
@@ -160,9 +168,9 @@ function buildWeeklyReportMetrics_(ctx, execDateObj) {
     return curW;
   });
 
-  const totalLeave4w = summarizeLeaveInPeriod_(allShifts, horizonStart, horizonEnd, resolveDocKey, resolveLeaveCat);
-  const lyTotalLeave4w = summarizeLeaveInPeriod_(allShifts, lyHorizonStart, lyHorizonEnd, resolveDocKey, resolveLeaveCat);
-  const partYukyuFyComp = buildPartTimeYukyuFiscalComparison_(allShifts, horizonEnd, resolveDocKey, resolveLeaveCat);
+  const totalLeave4w = summarizeLeaveInPeriod_(allShifts, horizonStart, horizonEnd, resolveDocKey, resolveLeaveCat, ctx);
+  const lyTotalLeave4w = summarizeLeaveInPeriod_(allShifts, lyHorizonStart, lyHorizonEnd, resolveDocKey, resolveLeaveCat, ctx);
+  const partYukyuFyComp = buildPartTimeYukyuFiscalComparison_(allShifts, horizonEnd, resolveDocKey, resolveLeaveCat, ctx);
   const absenceCrossMatrix = buildWeeklyAbsenceCrossMatrix_(weekFulfillment, allShifts, ctx, horizonStart, horizonEnd, 8);
   const horizonLossAnalysis = buildHorizonLossAndFulfillmentAnalysis_(dailyMap, allShifts, ctx, horizonStart, horizonEnd, resolveDocKey, resolveLeaveCat);
 
@@ -237,7 +245,6 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
   const resolveDocKey = buildUnifiedDoctorKeyResolver_(allShifts);
   const resolveLeaveCat = buildLeaveDoctorCategoryResolver_(allShifts, ctx, resolveDocKey);
 
-  // ★開院日マスタ引用による運営拠点数・1診必要時間数の算出（当月 / 前月 / 昨年同月 / 翌月）
   const scaleCur = calcMonthlyScaleByOpenDate_(ctx, mStart, mEnd, allShifts);
   const scalePrev = calcMonthlyScaleByOpenDate_(ctx, prevMStart, prevMEnd, allShifts);
   const scaleLy = calcMonthlyScaleByOpenDate_(ctx, lyStart, lyEnd, allShifts);
@@ -267,6 +274,13 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
   const lyFulfillment = summarizeFulfillmentForPeriod_(dailyMap, lyStart, lyEnd, `${lyYm}（昨年同月）`, ctx, allShifts);
   const nextFulfillment = summarizeFulfillmentForPeriod_(dailyMap, nextMStart, nextMEnd, `${nextYm}（翌月見込）`, ctx, allShifts);
 
+  // 翌月見込の2診実働時間も当月・昨年と同じスイープライン純2診重複時間に統一
+  const nextMonthShifts = allShifts.filter(s => s.d >= nextMStart && s.d <= nextMEnd);
+  const nextOps = buildMacroPeriodStatsFromShifts_(ctx, nextMonthShifts, nextMStart, nextMEnd);
+  if (nextOps && nextOps['グループ全体'] && nextOps['グループ全体'].twoDocHours > 0) {
+    nextFulfillment.pureTwoDocHours = nextOps['グループ全体'].twoDocHours;
+  }
+
   currentFulfillment.lyPedReqHours = scaleLy.req1stHours || lyFulfillment.pedReqHours;
   currentFulfillment.lyPedRate = lyFulfillment.pedRate;
   currentFulfillment.lyPedGapHours = lyFulfillment.pedGapHours;
@@ -276,7 +290,7 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
   currentFulfillment.lyCooFilledHours = lyFulfillment.cooFilledHours;
 
   const dowBreakdown = summarizeFulfillmentByDayOfWeek_(dailyMap, mStart, mEnd);
-  const topAbsenceCount = Number(ctx.settings.get('RANKING_TOP_ABSENCE_LIMIT') || 8);
+  const topAbsenceCount = Math.max(8, Number(ctx.settings.get('RANKING_TOP_ABSENCE_LIMIT') || 8));
   const clinicRanking = buildClinicFulfillmentRanking_(dailyMap, mStart, mEnd, topAbsenceCount, ctx, allShifts);
 
   const monthShifts = allShifts.filter(s => s.d >= mStart && s.d <= mEnd);
@@ -298,10 +312,10 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
   shiftOpsComparison.isLyIncomplete = isLyIncomplete;
 
   const leaveStats = {
-    cur: summarizeLeaveInPeriod_(allShifts, mStart, mEnd, resolveDocKey, resolveLeaveCat),
-    prev: summarizeLeaveInPeriod_(allShifts, prevMStart, prevMEnd, resolveDocKey, resolveLeaveCat),
-    ly: summarizeLeaveInPeriod_(allShifts, lyStart, lyEnd, resolveDocKey, resolveLeaveCat),
-    fyComp: buildPartTimeYukyuFiscalComparison_(allShifts, mEnd, resolveDocKey, resolveLeaveCat)
+    cur: summarizeLeaveInPeriod_(allShifts, mStart, mEnd, resolveDocKey, resolveLeaveCat, ctx),
+    prev: summarizeLeaveInPeriod_(allShifts, prevMStart, prevMEnd, resolveDocKey, resolveLeaveCat, ctx),
+    ly: summarizeLeaveInPeriod_(allShifts, lyStart, lyEnd, resolveDocKey, resolveLeaveCat, ctx),
+    fyComp: buildPartTimeYukyuFiscalComparison_(allShifts, mEnd, resolveDocKey, resolveLeaveCat, ctx)
   };
 
   const specialWageShifts = monthApps.filter(s => s.isSpecialWage);
@@ -321,7 +335,9 @@ function buildMonthlyReportMetrics_(ctx, targetYm) {
     : detectFrequencyChangeDoctors_(allShifts, mStart, mEnd, prevMStart, prevMEnd, lyStart, lyEnd, ctx);
 
   return {
-    reportType: '月次報告', targetYm, prevYm, lyYm, nextYm, periodStr: `${mStart} 〜 ${mEnd}`,
+    reportType: '月次報告', targetYm, prevYm, lyYm, nextYm,
+    mStartStr: mStart, mEndStr: mEnd,
+    periodStr: `${mStart} 〜 ${mEnd}`,
     generatedAt: Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/MM/dd HH:mm'),
     scaleComparison, currentFulfillment, lyFulfillment, nextFulfillment, dowBreakdown, clinicRanking,
     shiftOpsComparison, leaveStats, appSummary, cancelSummary,

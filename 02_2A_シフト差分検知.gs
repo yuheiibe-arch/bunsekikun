@@ -1,8 +1,8 @@
 /**
  * ============================================================================
  * 02_2A_シフト差分検知.gs
- * - 時系列メール比較用の explicitPrevBqData 引数に対応し、検知日を bqData.baseDate で正確に記録
- * - 「昨日いたが今日いない＝キャンセル」「勤務➔欠勤＝定期/常勤欠勤」「時間短縮＝部分キャンセル」「移動」を厳密分離
+ * - 常勤医師の勤務時間調整（会議・面談・半休等による部分短縮）をキャンセル誤検知しないよう除外
+ * - 『欠勤枠(1018)』単体行の誤検知を廃止し、実拠点のシフト減少のみを記録
  * ============================================================================
  */
 
@@ -100,6 +100,8 @@ function detectAndRecordBqShiftChanges_(ss, bqData, explicitPrevBqData) {
       const currClinic = curr ? curr.clinics.get(cKey) : null;
 
       if (currClinic) {
+        // 常勤医師のシフト時間調整（会議・面談・半休等）はキャンセルではないため除外
+        if (prev.isFullTime) continue;
         if (currClinic.workMin + 15 <= prevClinic.workMin) {
           const lostMin = prevClinic.workMin - currClinic.workMin;
           const uKey = `${detectDateStr}_${prev.date}_${prev.docKey}_${cKey}_PARTIAL_${lostMin}`;
@@ -113,7 +115,6 @@ function detectAndRecordBqShiftChanges_(ss, bqData, explicitPrevBqData) {
           }
         }
       } else {
-        // ① 勤務シフトから『欠勤』シフトへ変更されたケース（定期非常勤または常勤のキャンセル）
         if (curr && curr.hasKekkin) {
           const uKey = `${detectDateStr}_${prev.date}_${prev.docKey}_${cKey}_TO_KEKKIN`;
           if (!existingDiffKeys.has(uKey)) {
@@ -121,15 +122,13 @@ function detectAndRecordBqShiftChanges_(ss, bqData, explicitPrevBqData) {
             diffRowsToAdd.push([
               detectDateStr, prev.date, daysBefore, prevClinic.cNo, prevClinic.c, prevClinic.dp,
               prev.docName, prev.id, '欠勤', prevClinic.workMin || curr.kekkinMin || 540,
-              `${prevClinic.ivList.join(',')} ➔ 欠勤シフトへ変更`, uKey
+              `${prevClinic.ivList.join(',')} ➔ 欠勤変更`, uKey
             ]);
           }
           continue;
         }
-        // ② 有給へ変更されたケース
         if (curr && curr.hasYukyu) continue;
 
-        // ③ 同日の他拠点へ移動したケース（玉突き要因として記録）
         const movedToOtherClinic = curr && curr.clinics.size > 0 && Array.from(curr.clinics.keys()).some(k => !prev.clinics.has(k));
         if (movedToOtherClinic) {
           const newClinics = Array.from(curr.clinics.values()).map(x => x.c).join('・');
@@ -145,7 +144,6 @@ function detectAndRecordBqShiftChanges_(ss, bqData, explicitPrevBqData) {
           continue;
         }
 
-        // ④ 昨日いたが今日いない（非常勤・スポットはすべてシフトキャンセルとして記録。常勤の公休調整のみ除外）
         if (prev.isFullTime) continue;
         const uKey = `${detectDateStr}_${prev.date}_${prev.docKey}_${cKey}_CANCEL`;
         if (!existingDiffKeys.has(uKey)) {
@@ -157,24 +155,6 @@ function detectAndRecordBqShiftChanges_(ss, bqData, explicitPrevBqData) {
           ]);
         }
       }
-    }
-  }
-
-  // ⑤ 前日データ外から直接『欠勤』シフトが新規追加されたケースも補完
-  for (const [key, curr] of currMap.entries()) {
-    if (!curr.hasKekkin) continue;
-    const prev = prevMap.get(key);
-    if (prev && (prev.hasKekkin || prev.clinics.size > 0)) continue;
-
-    const daysBefore = calcDaysBefore(curr.date);
-    const uKey = `${detectDateStr}_${curr.date}_${curr.docKey}_NEW_KEKKIN`;
-    if (!existingDiffKeys.has(uKey)) {
-      existingDiffKeys.add(uKey);
-      diffRowsToAdd.push([
-        detectDateStr, curr.date, daysBefore, '1018', '欠勤枠', '小児科',
-        curr.docName, curr.id, '欠勤', curr.kekkinMin || 540,
-        '欠勤シフトへの新規登録', uKey
-      ]);
     }
   }
 

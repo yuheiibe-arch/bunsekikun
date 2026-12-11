@@ -93,3 +93,60 @@ function buildDebugDummyCommentary_(metrics, label) {
     `・抽出データ検証：応募 **${metrics.appSummary.totalCount}件（${metrics.appSummary.totalHours}h）** ／ キャンセル **${metrics.cancelSummary.totalCount}件（-${metrics.cancelSummary.totalLostHours}h）** ／ ネット純増減 **${netH >= 0 ? '+' : ''}${netH}h**`
   ].join('\n');
 }
+/**
+ * 🧹 『月次確定補完アーカイブ』のA列を文字列書式(@)に固定し、重複ブロックを除去して正規化する修復関数
+ */
+function repairMonthlyArchiveSheetNow() {
+  const ss = SpreadsheetApp.openById(getDailySyncConfig_().AGENT_SS_ID);
+  const sh = ss.getSheetByName('月次確定補完アーカイブ');
+  if (!sh || sh.getLastRow() < 2) {
+    console.log('対象データがありません。');
+    return;
+  }
+
+  const lastRow = sh.getLastRow();
+  const lastCol = Math.max(16, sh.getLastColumn());
+  const vals = sh.getRange(2, 1, lastRow - 1, lastCol).getDisplayValues();
+
+  // 年月ごとの連続ブロックを検出し、各月の「最後に書き込まれた最新ブロック」のみを残す
+  const latestBlockByYm = new Map();
+  let curYm = '';
+  let curBlock = [];
+
+  vals.forEach(r => {
+    const d = normalizeYmdForAgent_(r[1]);
+    if (!d || d.length < 10) return;
+    const ym = d.slice(0, 7);
+    r[0] = ym;
+    r[1] = d;
+
+    if (ym !== curYm) {
+      if (curYm && curBlock.length > 0) latestBlockByYm.set(curYm, curBlock);
+      curYm = ym;
+      curBlock = [r];
+    } else {
+      curBlock.push(r);
+    }
+  });
+  if (curYm && curBlock.length > 0) latestBlockByYm.set(curYm, curBlock);
+
+  const cleanRows = [];
+  const summary = [];
+  Array.from(latestBlockByYm.keys()).sort().forEach(ym => {
+    const rows = latestBlockByYm.get(ym);
+    rows.forEach(r => cleanRows.push(r));
+    summary.push(`${ym}:${rows.length}件`);
+  });
+
+  sh.getRange(2, 1, lastRow - 1, lastCol).clearContent();
+  sh.getRange(2, 1, Math.max(cleanRows.length + 5000, lastRow), 2).setNumberFormat('@');
+
+  const CHUNK = 5000;
+  for (let i = 0; i < cleanRows.length; i += CHUNK) {
+    const part = cleanRows.slice(i, i + CHUNK);
+    sh.getRange(2 + i, 1, part.length, lastCol).setValues(part);
+  }
+  SpreadsheetApp.flush();
+
+  console.log(`✅ アーカイブ修復＆文字列ロック完了！ ${vals.length}行 ➔ ${cleanRows.length}行 (${summary.join(', ')})`);
+}

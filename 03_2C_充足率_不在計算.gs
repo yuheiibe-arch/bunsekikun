@@ -1,9 +1,34 @@
 /**
  * ============================================================================
- * 03_2C_充足率_COO照合.gs
- * - ヶ/ケ表記揺れ（新百合ヶ丘・茅ヶ崎）の重複カウント防止 ＆ 過去月で稼働ゼロの未開院拠点を自動除外
+ * 03_2C_充足率_不在計算.gs
+ * - 年末年始(12/31〜1/3: 10:00-19:00営業)の必要時間スロット共通化と休館日除外に対応
  * ============================================================================
  */
+
+/**
+ * 指定日・拠点の小児科1診必要時間帯スロット（分単位）を返す共通関数
+ * - 通常日: 09:00-13:00 (540-780) + 15:00-21:00 (900-1260 ※北葛西のみ20:00=1200)
+ * - 年末年始(12/31〜1/3): 10:00-13:00 (600-780) + 15:00-19:00 (900-1140)
+ *   ※『設定』シートで NEW_YEAR_NO_LUNCH_BREAK = TRUE の場合は 10:00-19:00 通し(600-1140)
+ */
+function getClinicRequiredTimeSlotsForDate_(dStr, clinicName, ctxOpt) {
+  const mmdd = String(dStr || '').slice(5, 10);
+  const isNewYearSpecial = (mmdd === '12/31' || mmdd === '01/01' || mmdd === '01/02' || mmdd === '01/03');
+  if (isNewYearSpecial) {
+    const noLunchBreak = ctxOpt && ctxOpt.settings && String(ctxOpt.settings.get('NEW_YEAR_NO_LUNCH_BREAK') || '').toUpperCase() === 'TRUE';
+    return {
+      isSpecial: true,
+      closeMin: 1140,
+      slots: noLunchBreak ? [[600, 1140]] : [[600, 780], [900, 1140]]
+    };
+  }
+  const closeMin = String(clinicName || '').includes('北葛西') ? 1200 : 1260;
+  return {
+    isSpecial: false,
+    closeMin,
+    slots: [[540, 780], [900, closeMin]]
+  };
+}
 
 function formatAbsenceClinicLabel_(clinicRaw, deptRaw, ctx) {
   const isInt = String(deptRaw || '').includes('内科') || String(clinicRaw || '').includes('内科');
@@ -147,7 +172,6 @@ function enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, startSt
     }
   }
 
-  // ★拠点名（info.name）で重複排除し、新百合ヶ丘・茅ヶ崎等のヶ/ケ別名による2重計上を防止
   const openPedClinics = [];
   const seenClinicNames = new Set();
   for (const [key, info] of ctx.clinics.byName.entries()) {
@@ -158,6 +182,7 @@ function enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, startSt
   }
   if (openPedClinics.length === 0) return;
 
+  const closedSet = ctx._closedClinicDateSet || new Set();
   const resolveKey = buildUnifiedDoctorKeyResolver_(allShifts);
   const shiftsByDateClinic = new Map();
   const shiftCountByDate = new Map();
@@ -182,21 +207,23 @@ function enrichDailyFulfillmentWithBqFallback_(dailyMap, allShifts, ctx, startSt
     const dayShiftCnt = shiftCountByDate.get(dStr) || 0;
     if (dayShiftCnt === 0 || (dStr < todayYmd && dayShiftCnt < 25)) continue;
 
-    const isSpecial = (d.getMonth() + 1 === 12 && d.getDate() === 31) || (d.getMonth() + 1 === 1 && d.getDate() <= 3);
     let pedReqMin = 0, pedGapMin = 0, twoDocMin = 0;
     const estAbsences = existing && Array.isArray(existing.absences) ? [...existing.absences] : [];
 
     openPedClinics.forEach(cInfo => {
       if (cInfo.openDate && cInfo.openDate > dStr) return;
-      // 過去の完了期間において、期間中1件もシフトが存在しない拠点は当時未開院のため除外
       if (dStr < todayYmd && !activeClinicsInRange.has(cInfo.name)) return;
+      // シフト上で休館・休診と明記されている拠点は必要時間・不在時間の両方から除外
+      if (closedSet.has(`${dStr}_${cInfo.name}`)) return;
 
-      const closeMin = cInfo.name.includes('北葛西') ? 1200 : 1260;
-      const slots = isSpecial ? [[600, 780], [900, 1140]] : [[540, 780], [900, closeMin]];
-      const covCount = buildUniqueDoctorMinuteCoverage_(shiftsByDateClinic.get(`${dStr}_${cInfo.name}`));
+      const slotCfg = getClinicRequiredTimeSlotsForDate_(dStr, cInfo.name, ctx);
+      const dayEntries = shiftsByDateClinic.get(`${dStr}_${cInfo.name}`) || [];
+
+      // 年末年始で10:00-19:00通し記載だが13:00-15:00が自動分割されたケース等もスロットに合わせて正確に判定
+      const covCount = buildUniqueDoctorMinuteCoverage_(dayEntries);
 
       let cGap = 0;
-      slots.forEach(([sMin, eMin]) => {
+      slotCfg.slots.forEach(([sMin, eMin]) => {
         pedReqMin += (eMin - sMin);
         for (let min = sMin; min < eMin; min++) {
           if (covCount[min] === 0) cGap++;
@@ -234,6 +261,7 @@ function summarizeFulfillmentForPeriod_(dailyMap, startStr, endStr, label, ctx, 
   const periodSlotMin = { am: 0, pm: 0, nt: 0 };
 
   const shiftsIdx = buildShiftIntervalsIndexForRange_(allShifts || [], startStr, endStr, ctx);
+  const todayYmd = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/MM/dd');
 
   for (const [d, m] of dailyMap.entries()) {
     if (d < startStr || d > endStr) continue;
@@ -262,7 +290,7 @@ function summarizeFulfillmentForPeriod_(dailyMap, startStr, endStr, label, ctx, 
       entry.slots++;
 
       if (!isInt) {
-        const sb = calcClinicDaySlotBreakdown_(d, cLabel, gMin, shiftsIdx.get(`${d}_${cLabel}`) || []);
+        const sb = calcClinicDaySlotBreakdown_(d, cLabel, gMin, shiftsIdx.get(`${d}_${cLabel}`) || [], ctx);
         entry.amMin += sb.amMin;
         entry.pmMin += sb.pmMin;
         entry.ntMin += sb.ntMin;
@@ -284,7 +312,8 @@ function summarizeFulfillmentForPeriod_(dailyMap, startStr, endStr, label, ctx, 
 
   const pedRate = pedReq > 0 ? +(((pedReq - pedGap) / pedReq) * 100).toFixed(1) : null;
   const intRate = intReq > 0 ? +(((intReq - intGap) / intReq) * 100).toFixed(1) : null;
-  const rate2nd = (f2nd + r2nd) > 0 ? Math.round((f2nd / (f2nd + r2nd)) * 100) : null;
+  const hasReal2ndOpen = (r2nd > 0) || (endStr >= todayYmd && f2nd > 0);
+  const rate2nd = hasReal2ndOpen ? Math.round((f2nd / (f2nd + r2nd)) * 100) : null;
   const cooRate = cooReq > 0 ? Math.round((cooFil / cooReq) * 100) : null;
 
   const clinicMapObj = {};
@@ -319,12 +348,20 @@ function summarizeFulfillmentForPeriod_(dailyMap, startStr, endStr, label, ctx, 
 }
 
 function summarizeFulfillmentByDayOfWeek_(dailyMap, startStr, endStr) {
+  const todayYmd = Utilities.formatDate(new Date(), 'Asia/Tokyo', 'yyyy/MM/dd');
+  let totalR2nd = 0;
+  for (const [d, m] of dailyMap.entries()) {
+    if (d >= startStr && d <= endStr) totalR2nd += (m.req2ndMin || 0);
+  }
+  const hasReal2ndOpen = (totalR2nd > 0) || (endStr >= todayYmd);
+
   return ['月', '火', '水', '木', '金', '土', '日'].map(dow => {
-    let pedReq = 0, pedGap = 0, f2nd = 0, r2nd = 0, slots = 0;
+    let pedReq = 0, pedGap = 0, f2nd = 0, r2nd = 0, cooReq = 0, cooFil = 0, slots = 0;
     for (const [d, m] of dailyMap.entries()) {
       if (d >= startStr && d <= endStr && m.dow === dow) {
         pedReq += m.pedReqMin; pedGap += m.pedGapMin;
         f2nd += m.filled2ndMin; r2nd += m.req2ndMin;
+        cooReq += (m.cooReqMin || 0); cooFil += (m.cooFilledMin || 0);
         slots += (m.absences || []).filter(a => Number(a.gapMin) > 0 && !String(a.dept).includes('内科')).length;
       }
     }
@@ -334,7 +371,9 @@ function summarizeFulfillmentByDayOfWeek_(dailyMap, startStr, endStr) {
       pedReqHours: Math.round(pedReq / 60),
       pedGapHours: +(pedGap / 60).toFixed(1),
       absSlots: slots,
-      rate2nd: (f2nd + r2nd) > 0 ? Math.round((f2nd / (f2nd + r2nd)) * 100) : null
+      filled2ndHours: Math.round(f2nd / 60),
+      rate2nd: (hasReal2ndOpen && (f2nd + r2nd) > 0) ? Math.round((f2nd / (f2nd + r2nd)) * 100) : null,
+      cooRate: cooReq > 0 ? Math.round((cooFil / cooReq) * 100) : null
     };
   });
 }

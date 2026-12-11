@@ -1,7 +1,8 @@
 /**
  * ============================================================================
  * 03_1B_シフト履歴読込.gs
- * - 確定シフトブックが199行切れの月は『月次確定補完アーカイブ』から4,000件規模の完全データを優先統合
+ * - 『月次確定補完アーカイブ』読込時、A列の日付自動変換("2026/9"等のゼロ落ち)に影響されないよう
+ *   B列(勤務日)から直接 yyyy/MM を0埋め正規化して抽出する安全設計
  * ============================================================================
  */
 
@@ -99,23 +100,24 @@ function loadNormalizedShiftsInRange_(ctx, minDateStr, maxDateStr) {
   const dedupShiftKeySet = new Set();
   const allWorkedHistoryTracker = [];
 
-  // ★Step 0: 母艦の『月次確定補完アーカイブ』に完全データ(1,000件以上)がある月を最優先でロード（199行切れタブの混入を防止）
+  // ★Step 0: 母艦の『月次確定補完アーカイブ』から最優先ロード（B列の勤務日から yyyy/MM を0埋め正規化）
   const archSh = ctx.ss.getSheetByName('月次確定補完アーカイブ');
   if (archSh && archSh.getLastRow() >= 2) {
     const archVals = archSh.getRange(2, 1, archSh.getLastRow() - 1, 16).getDisplayValues();
     const byYm = new Map();
     archVals.forEach(r => {
-      const ym = String(r[0] || '').trim();
-      if (!ym || ym < minYm || ym > maxYm) return;
+      const d = normalizeYmdForAgent_(r[1]);
+      if (!d || d.length < 10) return;
+      const ym = d.slice(0, 7); // 常に "2026/09" 形式（7文字）を保証
+      if (ym < minYm || ym > maxYm) return;
       if (!byYm.has(ym)) byYm.set(ym, []);
-      byYm.get(ym).push(r);
+      byYm.get(ym).push({ d, r });
     });
-    for (const [ym, rows] of byYm.entries()) {
-      if (rows.length < 500) continue;
+    for (const [ym, items] of byYm.entries()) {
+      if (items.length < 500) continue;
       let added = 0;
-      rows.forEach(r => {
-        const d = normalizeYmdForAgent_(r[1]);
-        if (!d || d < minDateStr || d > maxDateStr) return;
+      items.forEach(({ d, r }) => {
+        if (d < minDateStr || d > maxDateStr) return;
         const rawName = r[7].trim(), idStr = cleanLicenseIdStr_(r[8]);
         const cStr = r[3].trim(), dpStr = (r[4] || '小児科').trim(), tStr = r[5].trim(), tpStr = r[11].trim();
         if ((rawName || idStr) && tpStr !== '有給' && tpStr !== '欠勤' && !/有給|有休|欠勤/.test(cStr)) {
